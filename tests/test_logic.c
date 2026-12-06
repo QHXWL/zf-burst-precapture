@@ -23,6 +23,7 @@ static void ok(int c, const char *what) {
 }
 
 static uint32_t want(uint32_t a, uint32_t b, uint32_t o, uint32_t st) {
+    nvram_ok = 1u; nvram_masked = 1u;
     rel_a = a; rel_b = b; on = o; stopping = st;
     const uint32_t w = want_bits();
     stopping = 0u;
@@ -58,7 +59,7 @@ static uint8_t sim_state[ZFB_STATE_BYTES];
 static uint8_t sim_path[PATH_BYTES];
 static char sim_saved_sel[128];
 static uint32_t sim_have_sel;
-static uint32_t sim_ds_bits = 1u, sim_ds_d3 = 1u, sim_ds_post = 2u;
+static uint32_t sim_ds_bits = 1u, sim_ds_d3 = 1u, sim_ds_post = 2u, sim_nvram_ds_bits = 1u;
 static uint32_t sim_bits_zero_in_hsfc;
 static FxUiControl sim_controls[UI_LAST + 1u];
 static FxUiEvent sim_next_ev;
@@ -159,6 +160,7 @@ static void sim_reset_module_globals(void) {
     stat_err = shown_err = 0;
     memset(cur, 0, sizeof(cur));
     tab_ok = row = pre_ok = hsfc_ok = caves_ready = reuse_state = have_main = leg_n = 0u;
+    nvram_pa = 0u; nvram_ok = nvram_masked = nvram_cur = 0u;
     err = tab_err = hsfc_err = 0;
     selk = selphase = sel_last1 = sel_first_missing = 0u;
     idx = up_off = cfg_idx = cur_armed = d3_dirty = d3_overridden = post_overridden = 0u;
@@ -183,7 +185,7 @@ static void sim_init_stock_fw(void) {
     memset(sim_controls, 0, sizeof(sim_controls));
     sim_saved_sel[0] = '\0';
     sim_have_sel = 0u;
-    sim_ds_bits = 1u; sim_ds_d3 = 1u; sim_ds_post = 2u;
+    sim_ds_bits = 1u; sim_ds_d3 = 1u; sim_ds_post = 2u; sim_nvram_ds_bits = 1u;
     sim_bits_zero_in_hsfc = 0u;
     sim_has_ev = 0;
     sim_clean_count = sim_isync_count = sim_cave_uploads = 0u;
@@ -195,6 +197,9 @@ static void sim_init_stock_fw(void) {
 
     for (unsigned i = 0; i < NPRE; ++i)
         sim_write_pa(sim_va_to_pa(k_pre_va[i]), k_pre_val[i], 4u);
+    sim_write_pa(sim_va_to_pa(NVRAM_INSN_VA), NVRAM_INSN_VAL, 4u);
+    sim_write_pa(sim_va_to_pa(NVRAM_DSID_VA), NVRAM_DSID_VAL, 8u);
+    sim_write_pa(sim_va_to_pa(NVRAM_SZ_VA), 2u, 4u);
     for (unsigned i = 0; i < NROWS; ++i)
         sim_write_pa(sim_va_to_pa(CHX_VA(i)), stock_word(i), 8u);
     for (unsigned i = 0; i < ZFB_TEXT_HOOK_COUNT; ++i)
@@ -352,6 +357,8 @@ static void sim_service_req(const FxServiceRequest *q, FxServiceReply *r) {
             if (sim_fail_ds_set_cnt && (uint32_t)ca[0] == sim_fail_ds_set_id) { --sim_fail_ds_set_cnt; r->result = FX_ARGUMENT; return; }
             if (ca[0] == DS_RAW_AD_BITS) {
                 sim_ds_bits = (uint32_t)ca[1];
+                if (sim_read_pa(sim_va_to_pa(NVRAM_SZ_VA), 4u) != 0u)
+                    sim_nvram_ds_bits = sim_ds_bits;
                 const uint64_t rb = sim_read_pa(REL_B_VA, 8u) >> 32;
                 if (sim_ds_bits == 0u && (rb == 3u || rb == 6u)) sim_bits_zero_in_hsfc = 1u;
             } else if (ca[0] == DS_PRE_BURST) sim_ds_d3 = (uint32_t)ca[1];
@@ -1170,6 +1177,66 @@ int main(void) {
         sim_run_until_idle(&now_ms, FX_EVENT_INIT, 4000u);
         ok(files_h == 0u && hsfc_ok == 0u && sim_ds_bits == 0u,
            "P2 boot fallback: !files_h + HSFC init fail runs to_poll() immediately & syncs H+ 12-bit");
+    }
+
+    /* 7m. NVRAM-write suppression for DS 0x0600040A (RawAdBits) */
+    {
+        /* (a) Normal startup masks 0x0A02954218 (2 -> 0) before allowing DS 0x0600040A = 0 in H+ */
+        sim_reset_module_globals();
+        sim_init_stock_fw();
+        sim_write_pa(REL_B_VA, (uint64_t)2u << 32, 8u); /* H+ selected */
+        now_ms = 38000u;
+        sim_run_until_idle(&now_ms, FX_EVENT_INIT, 4000u);
+        ok(nvram_ok == 1u && nvram_masked == 1u && nvram_cur == 0u,
+           "NVRAM(a): normal startup sets nvram_ok=1, nvram_masked=1, nvram_cur=0");
+        ok(sim_read_pa(sim_va_to_pa(NVRAM_SZ_VA), 4u) == 0u,
+           "NVRAM(a): 0x0A02954218 masked 2 -> 0");
+        ok(sim_ds_bits == 0u && sim_nvram_ds_bits == 1u,
+           "NVRAM(a): H+ sets RAM DS 0x0600040A = 0 while NVRAM stays 14-bit (1)");
+
+        /* (d) FX_EVENT_STOP restores DS 0x0600040A = 1 AND restores 0x0A02954218 = 2 */
+        sim_run_to_stop_done(&now_ms, 2000u);
+        ok(stage == ST_DONE && sim_ds_bits == 1u && sim_read_pa(sim_va_to_pa(NVRAM_SZ_VA), 4u) == 2u,
+           "NVRAM(d): FX_EVENT_STOP restores DS 0x0600040A=1 and 0x0A02954218=2");
+        ok(nvram_masked == 0u && nvram_cur == 2u,
+           "NVRAM(d): module state tracks nvram_masked=0, nvram_cur=2 after STOP");
+
+        /* (b) Self-heal: if DS 0x0600040A starts as 0 with sz == 2, prop_set(1) runs BEFORE sz = 0 */
+        sim_reset_module_globals();
+        sim_init_stock_fw();
+        sim_ds_bits = 0u;
+        sim_nvram_ds_bits = 0u;
+        sim_write_pa(REL_B_VA, (uint64_t)2u << 32, 8u); /* H+ selected */
+        now_ms = 40000u;
+        sim_run_until_idle(&now_ms, FX_EVENT_INIT, 4000u);
+        ok(sim_nvram_ds_bits == 1u && sim_read_pa(sim_va_to_pa(NVRAM_SZ_VA), 4u) == 0u,
+           "NVRAM(b): self-heal flushed DS 0x0600040A=1 to NVRAM BEFORE masking sz=0");
+        ok(sim_ds_bits == 0u,
+           "NVRAM(b): after self-heal + mask, H+ still enters 12-bit in RAM without touching NVRAM");
+
+        /* (c1) Foreign NVRAM_DSID_VA refuses to mask AND refuses to set 0x0600040A = 0 */
+        sim_reset_module_globals();
+        sim_init_stock_fw();
+        sim_write_pa(sim_va_to_pa(NVRAM_DSID_VA), UINT64_C(0x0000009206000499), 8u);
+        sim_write_pa(REL_B_VA, (uint64_t)2u << 32, 8u); /* H+ selected */
+        now_ms = 42000u;
+        sim_run_until_idle(&now_ms, FX_EVENT_INIT, 4000u);
+        ok(nvram_ok == 0u && nvram_masked == 0u && sim_read_pa(sim_va_to_pa(NVRAM_SZ_VA), 4u) == 2u,
+           "NVRAM(c1): foreign NVRAM_DSID_VA refuses to mask 0x0A02954218");
+        ok(sim_ds_bits == 1u && want_bits() == 1u,
+           "NVRAM(c1): foreign NVRAM_DSID_VA refuses to set DS 0x0600040A = 0 in H+");
+
+        /* (c2) Foreign 0x40FDDDF0 refuses to mask AND refuses to set 0x0600040A = 0 */
+        sim_reset_module_globals();
+        sim_init_stock_fw();
+        sim_write_pa(sim_va_to_pa(NVRAM_INSN_VA), UINT32_C(0xd503201f), 4u);
+        sim_write_pa(REL_B_VA, (uint64_t)2u << 32, 8u); /* H+ selected */
+        now_ms = 44000u;
+        sim_run_until_idle(&now_ms, FX_EVENT_INIT, 4000u);
+        ok(nvram_ok == 0u && nvram_masked == 0u && sim_read_pa(sim_va_to_pa(NVRAM_SZ_VA), 4u) == 2u,
+           "NVRAM(c2): foreign 0x40FDDDF0 refuses to mask 0x0A02954218");
+        ok(sim_ds_bits == 1u && want_bits() == 1u,
+           "NVRAM(c2): foreign 0x40FDDDF0 refuses to set DS 0x0600040A = 0 in H+");
     }
 
     printf("%s (%d checks, %d failures)\n", fails ? "FAIL" : "PASS", checks, fails);

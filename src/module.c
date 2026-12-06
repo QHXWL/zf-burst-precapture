@@ -30,6 +30,11 @@
 #define DS_RAW_AD_BITS  UINT32_C(0x0600040a)    /* 1 = 14-bit (stock), 0 = 12-bit (H+ only!) */
 #define DS_PRE_BURST    UINT32_C(0x02001945)    /* d3 pre-release: 0 None, 1 0.3s, 2 0.5s, 3 1.0s */
 #define DS_POST_BURST   UINT32_C(0x02001946)    /* d3 post-release: 0 1s, 1 2s, 2 3s, 3 Max */
+#define NVRAM_INSN_VA   UINT64_C(0x40fdddF0)    /* 0x40FDDDBC: b.ne 0x40fdde50 (sz==0 -> no-op) */
+#define NVRAM_INSN_VAL  UINT32_C(0x54000301)
+#define NVRAM_DSID_VA   UINT64_C(0x0a02954210)  /* entry #74: dsid=0x0600040A, nv_off=0x92 */
+#define NVRAM_DSID_VAL  UINT64_C(0x000000920600040a)
+#define NVRAM_SZ_VA     UINT64_C(0x0a02954218)  /* entry #74 sz: 2 stock, 0 suppresses NVRAM write */
 #define REL_A_VA        UINT64_C(0x0a03cd9188)  /* u32 key 0x2000 */
 #define REL_B_VA        UINT64_C(0x0a03cd9190)  /* high u32 at 0x9194 = key 0x1F26 */
 #define TABLE_VA        UINT64_C(0x0a02b71fd0)  /* H+ ms interval table */
@@ -111,6 +116,8 @@ static const uint8_t *png_blob(uint32_t i) {
 enum {
     ST_OPEN_MACH = 0, ST_PRE, ST_DECL_GET, ST_OPEN_GET, ST_DECL_SET, ST_OPEN_SET,
     ST_OPEN_TRANS, ST_XL, ST_XLW, ST_TAB_CHECK,
+    ST_NV_INSN, ST_NV_DSID, ST_NV_XL, ST_NV_XLW, ST_NV_SZ_RD,
+    ST_NV_HEAL_GET, ST_NV_HEAL_SET, ST_NV_MASK_W, ST_NV_MASK_C,
     /* HSFC preflight */
     ST_CA_XL, ST_CA_XLW, ST_CB_XL, ST_CB_XLW,
     ST_TH_XL, ST_TH_XLW, ST_TH_RD,
@@ -143,7 +150,7 @@ enum {
     ST_UI_QUERY, ST_UI_ITEM, ST_IDLE,
     ST_REL_A, ST_REL_B, ST_PHOTO_MOVIE, ST_INFO_RD, ST_STAT_NEF, ST_STAT_ERR, ST_GET_BITS, ST_SET_BITS, ST_TAB_R, ST_TAB_W, ST_TAB_C,
     ST_SAVE_RM, ST_SAVE_OPEN, ST_SAVE_WRITE, ST_SAVE_CLOSE, ST_LEG_PATH, ST_LEG_RM,
-    ST_STOP_CLOSE_FILE, ST_STOP_SET, ST_STOP_TW, ST_STOP_TC, ST_DONE
+    ST_STOP_CLOSE_FILE, ST_STOP_SET, ST_STOP_NV_W, ST_STOP_NV_C, ST_STOP_TW, ST_STOP_TC, ST_DONE
 };
 
 static FxSdkClient client;
@@ -172,6 +179,8 @@ static uint32_t stat_nef, stat_fail, shown_nef, shown_fail;
 static int32_t stat_err, shown_err;
 static uint64_t cur[NROWS];
 static uint32_t tab_ok, row, pre_ok, hsfc_ok, caves_ready, reuse_state, have_main, leg_n;
+static uint64_t nvram_pa;
+static uint32_t nvram_ok, nvram_masked, nvram_cur;
 static const char *err, *tab_err, *hsfc_err;
 static uint32_t selk, selphase, sel_last1, sel_first_missing;
 
@@ -229,8 +238,8 @@ static uint32_t put_hex32(char *d, uint32_t p, uint32_t cap, uint32_t v) {
 
 static int in_hplus(void) { return photo_movie != 1u && rel_a == 1u && rel_b == 2u; }
 static int in_hsfc(void)  { return photo_movie != 1u && rel_a == 1u && (rel_b == 3u || rel_b == 6u); }
-/* Mandatory coexistence rule: DS 0x0600040A = 0 ONLY in H+; NEVER set 0 in C15/C30! */
-static uint32_t want_bits(void) { return (on && !stopping && in_hplus()) ? 0u : 1u; }
+/* Mandatory coexistence rule: DS 0x0600040A = 0 ONLY in H+ and ONLY when NVRAM write suppression is active! */
+static uint32_t want_bits(void) { return (nvram_ok && nvram_masked && on && !stopping && in_hplus()) ? 0u : 1u; }
 
 static uint32_t pre_frames_for(uint32_t fps, uint32_t tenths) {
     if (tenths < 1u || tenths > 10u) return 0u;
@@ -760,6 +769,10 @@ static void stop_next_hplus(void) {
     while (row < NROWS && (!tab_ok || cur[row] == stock_word(row))) ++row;
     stage = row < NROWS ? ST_STOP_TW : ST_DONE;
 }
+static void stop_after_set(void) {
+    if (nvram_ok && nvram_masked && nvram_pa) { stage = ST_STOP_NV_W; return; }
+    row = 0u; stop_next_hplus();
+}
 
 static void finish_disarm_props(void) {
     hsfc_dirty = 0u;
@@ -769,7 +782,7 @@ static void finish_disarm_props(void) {
     post_overridden = 0u;
     if (stopping) {
         if (set_h) stage = ST_STOP_SET;
-        else { row = 0u; stop_next_hplus(); }
+        else stop_after_set();
         return;
     }
     refresh_ui = 1u;
@@ -857,7 +870,7 @@ static void to_stop(uint64_t now_ms) {
         return;
     }
     if (set_h) { stage = ST_STOP_SET; return; }
-    row = 0u; stop_next_hplus();
+    stop_after_set();
 }
 
 static int in_stop_flow(uint32_t st) {
@@ -867,7 +880,8 @@ static int in_stop_flow(uint32_t st) {
            st == ST_REST_DP_W || st == ST_REST_DP_C ||
            st == ST_REST_TH_W || st == ST_REST_TH_C || st == ST_REST_TH_S ||
            st == ST_REST_D3 || st == ST_REST_POST ||
-           st == ST_STOP_SET || st == ST_STOP_TW || st == ST_STOP_TC || st == ST_DONE;
+           st == ST_STOP_SET || st == ST_STOP_NV_W || st == ST_STOP_NV_C ||
+           st == ST_STOP_TW || st == ST_STOP_TC || st == ST_DONE;
 }
 
 static void advance(const FxServiceReply *rp, uint64_t now_ms) {
@@ -900,18 +914,68 @@ static void advance(const FxServiceReply *rp, uint64_t now_ms) {
         else { tab_err = "no core.translation"; hsfc_fail("no core.translation"); stage = ST_OPEN_FILES; }
         break;
     case ST_XL:
-        if (!pa_of(rp, TABLE_VA, &pa)) { tab_err = "table translate"; idx = 0u; stage = ST_CA_XL; break; }
+        if (!pa_of(rp, TABLE_VA, &pa)) { tab_err = "table translate"; stage = ST_NV_INSN; break; }
         page_pa = pa & ~UINT64_C(0xfff);
         stage = ST_XLW;
         break;
     case ST_XLW:
-        if (!pa_of(rp, page_pa, &pa) || pa != page_pa) { tab_err = "table RO"; page_pa = 0u; idx = 0u; stage = ST_CA_XL; break; }
+        if (!pa_of(rp, page_pa, &pa) || pa != page_pa) { tab_err = "table RO"; page_pa = 0u; stage = ST_NV_INSN; break; }
         row = 0u; stage = ST_TAB_CHECK;
         break;
     case ST_TAB_CHECK:
-        if (res != FX_OK || !word_ok(row, rp->value[0])) { tab_err = "table foreign"; idx = 0u; stage = ST_CA_XL; break; }
+        if (res != FX_OK || !word_ok(row, rp->value[0])) { tab_err = "table foreign"; stage = ST_NV_INSN; break; }
         cur[row] = rp->value[0];
-        if (++row >= NROWS) { tab_ok = 1u; idx = 0u; stage = ST_CA_XL; }
+        if (++row >= NROWS) { tab_ok = 1u; stage = ST_NV_INSN; }
+        break;
+
+    /* ---- NVRAM-write suppression preflight for DS 0x0600040A (RawAdBits) */
+    case ST_NV_INSN:
+        if (res != FX_OK || (uint32_t)rp->value[0] != NVRAM_INSN_VAL) { nvram_ok = 0u; idx = 0u; stage = ST_CA_XL; break; }
+        stage = ST_NV_DSID;
+        break;
+    case ST_NV_DSID:
+        if (res != FX_OK || rp->value[0] != NVRAM_DSID_VAL) { nvram_ok = 0u; idx = 0u; stage = ST_CA_XL; break; }
+        stage = ST_NV_XL;
+        break;
+    case ST_NV_XL:
+        if (!pa_of(rp, NVRAM_SZ_VA, &pa)) { nvram_ok = 0u; idx = 0u; stage = ST_CA_XL; break; }
+        nvram_pa = pa;
+        stage = ST_NV_XLW;
+        break;
+    case ST_NV_XLW:
+        if (!pa_of(rp, nvram_pa, &pa) || pa != nvram_pa) { nvram_ok = 0u; nvram_pa = 0u; idx = 0u; stage = ST_CA_XL; break; }
+        stage = ST_NV_SZ_RD;
+        break;
+    case ST_NV_SZ_RD: {
+        const uint32_t sz = (uint32_t)rp->value[0];
+        if (res != FX_OK || (sz != 2u && sz != 0u)) { nvram_ok = 0u; nvram_pa = 0u; idx = 0u; stage = ST_CA_XL; break; }
+        nvram_cur = sz;
+        nvram_ok = 1u;
+        if (sz == 0u) { nvram_masked = 1u; idx = 0u; stage = ST_CA_XL; break; }
+        if (get_h && set_h) { stage = ST_NV_HEAL_GET; break; }
+        nvram_ok = 0u; idx = 0u; stage = ST_CA_XL;
+        break;
+    }
+    case ST_NV_HEAL_GET:
+        if (res != FX_OK) { nvram_ok = 0u; idx = 0u; stage = ST_CA_XL; break; }
+        bits = (uint32_t)rp->value[0];
+        stage = (bits == 0u) ? ST_NV_HEAL_SET : ST_NV_MASK_W;
+        break;
+    case ST_NV_HEAL_SET:
+        if (res != FX_OK) { nvram_ok = 0u; idx = 0u; stage = ST_CA_XL; break; }
+        bits = 1u;
+        stage = ST_NV_MASK_W;
+        break;
+    case ST_NV_MASK_W:
+        if (res != FX_OK) { nvram_ok = 0u; idx = 0u; stage = ST_CA_XL; break; }
+        stage = ST_NV_MASK_C;
+        break;
+    case ST_NV_MASK_C:
+        if (res != FX_OK) { nvram_ok = 0u; idx = 0u; stage = ST_CA_XL; break; }
+        nvram_cur = 0u;
+        nvram_masked = 1u;
+        idx = 0u;
+        stage = ST_CA_XL;
         break;
 
     /* ---- HSFC preflight: Cave A, Cave B, 17 .text hooks, 17 .data ptrs, 6 .data words */
@@ -1491,7 +1555,16 @@ static void advance(const FxServiceReply *rp, uint64_t now_ms) {
         file_h = 0u;
         to_stop(now_ms);
         break;
-    case ST_STOP_SET: row = 0u; stop_next_hplus(); break;
+    case ST_STOP_SET: stop_after_set(); break;
+    case ST_STOP_NV_W:
+        if (res != FX_OK) { row = 0u; stop_next_hplus(); break; }
+        stage = ST_STOP_NV_C;
+        break;
+    case ST_STOP_NV_C:
+        if (res == FX_OK) { nvram_cur = 2u; nvram_masked = 0u; }
+        row = 0u;
+        stop_next_hplus();
+        break;
     case ST_STOP_TW:
         if (res != FX_OK) { stage = ST_DONE; break; }
         stage = ST_STOP_TC;
@@ -1515,6 +1588,15 @@ static void submit(const FxServiceModule *api) {
     case ST_XLW:        (void)translate(api, page_pa, FX_TRANSLATE_EL1_WRITE); break;
     case ST_TAB_CHECK:
     case ST_TAB_R:      (void)mach_read(api, CHX_VA(row), 8u); break;
+    case ST_NV_INSN:    (void)mach_read(api, NVRAM_INSN_VA, 4u); break;
+    case ST_NV_DSID:    (void)mach_read(api, NVRAM_DSID_VA, 8u); break;
+    case ST_NV_XL:      (void)translate(api, NVRAM_SZ_VA, FX_TRANSLATE_EL1_READ); break;
+    case ST_NV_XLW:     (void)translate(api, nvram_pa, FX_TRANSLATE_EL1_WRITE); break;
+    case ST_NV_SZ_RD:   (void)mach_read(api, NVRAM_SZ_VA, 4u); break;
+    case ST_NV_HEAL_GET:(void)call2(api, get_h, DS_RAW_AD_BITS, 0u); break;
+    case ST_NV_HEAL_SET:(void)call2(api, set_h, DS_RAW_AD_BITS, 1u); break;
+    case ST_NV_MASK_W:  (void)mach(api, FX_MACHINE_WRITE, nvram_pa, 0u, 4u); break;
+    case ST_NV_MASK_C:  (void)mach(api, FX_MACHINE_CLEAN, nvram_pa, 0u, 4u); break;
     case ST_TAB_W:      (void)mach(api, FX_MACHINE_WRITE, row_pa(row), want_word(row), 8u); break;
     case ST_TAB_C:
     case ST_STOP_TC:    (void)mach(api, FX_MACHINE_CLEAN, row_pa(row), 0u, 8u); break;
@@ -1651,6 +1733,8 @@ static void submit(const FxServiceModule *api) {
     case ST_GET_BITS:   (void)call2(api, get_h, DS_RAW_AD_BITS, 0u); break;
     case ST_SET_BITS:   (void)call2(api, set_h, DS_RAW_AD_BITS, want_bits()); break;
     case ST_STOP_SET:   (void)call2(api, set_h, DS_RAW_AD_BITS, 1u); break;
+    case ST_STOP_NV_W:  (void)mach(api, FX_MACHINE_WRITE, nvram_pa, 2u, 4u); break;
+    case ST_STOP_NV_C:  (void)mach(api, FX_MACHINE_CLEAN, nvram_pa, 0u, 4u); break;
     case ST_UI_QUERY:   (void)fx_sdk_ui_query(&client, api, 0u); break;
     case ST_UI_ITEM:    (void)ui_item(api, ui_i); break;
     case ST_IDLE:
