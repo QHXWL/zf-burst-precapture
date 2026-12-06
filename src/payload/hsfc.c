@@ -9,6 +9,8 @@
 #include "zfb_state.h"
 #include "nef.h"
 
+#define ZFB_CAVE_B(name) __attribute__((section(".cave_b." #name)))
+
 /* ---- memory helpers */
 static inline uint64_t r64(uint64_t a) { return *(volatile uint64_t *)(uintptr_t)a; }
 static inline uint32_t r32(uint64_t a) { return *(volatile uint32_t *)(uintptr_t)a; }
@@ -52,6 +54,7 @@ typedef uint32_t (*fn_dcf_put_t)(uint64_t);
 typedef uint32_t (*fn_gui_cb_t)(uint32_t, uint64_t);
 typedef void     (*fn_ev_set_t)(uint64_t, uint32_t);
 typedef uint64_t (*fn_buf_pub_t)(uint32_t, uint32_t);
+typedef void     (*fn_expand_t)(uint64_t, uint64_t);
 
 #define FN_PROP_GET      ((fn_u32_u32_t)(uintptr_t)ZF_FN_PROP_GET)
 #define FN_ALLOC_SLOT    ((fn_alloc_t)(uintptr_t)ZF_FN_ALLOC_SLOT)
@@ -82,6 +85,7 @@ typedef uint64_t (*fn_buf_pub_t)(uint32_t, uint32_t);
 #define FN_CB_STAR       ((fn_gui_cb_t)(uintptr_t)ZF_FN_CB_STAR)
 #define FN_CB_MODE       ((fn_gui_cb_t)(uintptr_t)ZF_FN_CB_MODE)
 #define FN_BUF_PUBLISH   ((fn_buf_pub_t)(uintptr_t)ZF_FN_BUF_PUBLISH)
+#define FN_EXPAND        ((fn_expand_t)(uintptr_t)ZF_FN_EXPAND)
 
 /* ---- TicoRAW bitrate & Pool 0x3E granule sizing */
 static const uint8_t k_rate_tenths[9] = { 10u, 20u, 30u, 40u, 50u, 60u, 70u, 15u, 25u };
@@ -285,8 +289,9 @@ uint32_t rawrec_slot3(uint64_t page) {
     return 1u;
 }
 
-uint32_t hook_g(uint32_t dsid) {
+uint32_t hook_g(uint32_t dsid, uint64_t caller_lr) {
     uint32_t v = FN_PROP_GET(dsid);
+    if (caller_lr == ZF_LR_PRED_0X2F) return v;
     const struct zfb_state *st = zfb_st();
     if (dsid == 0x1F26u && raw_mod_on(st) && r32(ZF_DS_TONE) == 0u && (v - 3u) <= 3u)
         return 0u;
@@ -344,12 +349,22 @@ static void gui_requeue(uint32_t idx, uint32_t source) {
 uint32_t cb_qcode(uint32_t v, uint64_t rec) {
     const struct zfb_state *st = zfb_st();
     uint64_t p = rec ? r64(rec + 0x48u) : 0u;
-    if (!hn_display(st) || !p) return FN_CB_QCODE(v, rec);
-    uint32_t code = ocode(r32(ZF_DS_QUALITY), r32(ZF_DS_GRADE), r32(p));
-    if (code == r32(p)) return 0u;
-    w32(p, code);
-    w8(rec + 0x58u, 1u);
-    return 1u;
+    uint32_t changed = 0u;
+    if (!hn_display(st) || !p) {
+        changed = FN_CB_QCODE(v, rec);
+    } else {
+        uint32_t code = ocode(r32(ZF_DS_QUALITY), r32(ZF_DS_GRADE), r32(p));
+        if (code != r32(p)) {
+            w32(p, code);
+            w8(rec + 0x58u, 1u);
+            changed = 1u;
+        }
+    }
+    if (changed && in_modded_hsfc(st) && FN_LOCK(ZF_G_CREATE_LOCK, 2u, 1u) == ZF_DB_OK) {
+        FN_DB_REMAIN(1u);
+        FN_UNLOCK(ZF_G_CREATE_LOCK);
+    }
+    return changed;
 }
 
 uint32_t cb_qstar(uint32_t v, uint64_t rec) {
@@ -555,6 +570,7 @@ void teardown_pre(uint64_t r) {
     }
 }
 
+ZFB_CAVE_B(jpeg_width)
 static uint32_t jpeg_width(const uint8_t *p, uint32_t n) {
     uint32_t i = 2u;
     while (i < n) {
@@ -576,6 +592,7 @@ static uint32_t jpeg_width(const uint8_t *p, uint32_t n) {
     return 0u;
 }
 
+ZFB_CAVE_B(find_previews)
 static int find_previews(uint64_t entry, uint64_t *vga_pa_out, uint32_t *vga_len_out,
                          uint64_t *fhd_pa_out, uint32_t *fhd_len_out) {
     *vga_pa_out = 0u;
@@ -606,6 +623,7 @@ static int find_previews(uint64_t entry, uint64_t *vga_pa_out, uint32_t *vga_len
     return *vga_len_out != 0u ? 0 : -1;
 }
 
+ZFB_CAVE_B(active_dims)
 static void active_dims(uint32_t area, uint16_t *aw, uint16_t *ah) {
     if (area == 1u)      { *aw = 3984u; *ah = 2656u; }
     else if (area == 4u) { *aw = 6048u; *ah = 3400u; }
@@ -627,6 +645,7 @@ struct zfb_nef_io {
     uint32_t thumb_bytes;
 };
 
+ZFB_CAVE_B(prepare_nef)
 static int prepare_nef(struct zfb_state *st, const struct zfb_frame *f, uint64_t j, struct zfb_nef_io *io) {
     uint64_t e = f->e, m = f->m;
     uint64_t raw_addr = r64(e + 0x40u);
@@ -695,12 +714,14 @@ static int prepare_nef(struct zfb_state *st, const struct zfb_frame *f, uint64_t
     return 0;
 }
 
+ZFB_CAVE_B(db_remain_locked)
 static void db_remain_locked(void) {
     if (FN_LOCK(ZF_G_CREATE_LOCK, 0xC8u, 50u) != ZF_DB_OK) return;
     FN_DB_REMAIN(1u);
     FN_UNLOCK(ZF_G_CREATE_LOCK);
 }
 
+ZFB_CAVE_B(dcf_register_nef)
 static uint32_t dcf_register_nef(uint32_t slot, uint32_t jid, uint64_t total_bytes) {
     if (slot > 1u) return 1u;
     uint64_t db = r64(ZF_G_DB + 8ull * slot);
@@ -712,6 +733,7 @@ static uint32_t dcf_register_nef(uint32_t slot, uint32_t jid, uint64_t total_byt
     return rc;
 }
 
+ZFB_CAVE_B(dcf_cancel_checked)
 static int dcf_cancel_checked(uint32_t id) {
     FN_DB_CANCEL(id);
     uint64_t fo = FN_DCF_GET(id);
@@ -721,6 +743,7 @@ static int dcf_cancel_checked(uint32_t id) {
     return !(s == 2u || s == 3u || s == 8u);
 }
 
+ZFB_CAVE_B(write_nef_seg)
 static uint32_t write_nef_seg(struct zfb_state *st, uint32_t nid, uint64_t m,
                               const struct zfb_nef_io *io, int raw_only) {
     uint8_t *jp = st->jreq, *at = st->attr, *dm = st->dims, *th = st->thumb;
@@ -782,12 +805,14 @@ static uint32_t write_nef_seg(struct zfb_state *st, uint32_t nid, uint64_t m,
     return FN_WRITE_ENTRY(0u, 3u, jp_va);
 }
 
+ZFB_CAVE_B(two_lists)
 static int two_lists(uint64_t r, uint32_t role, uint32_t pri) {
     if (!r) return 0;
     return zfb_two_lists_vals(role, pri, r32(r + 0x14u), r32(r + 0x18u), r32(r + 0x24u),
                               r32(r + 0x38u), r32(r + 0x1Cu), r32(r + 0x28u));
 }
 
+ZFB_CAVE_B(hook_write)
 uint32_t hook_write(uint32_t sink, uint32_t fmt, uint64_t j) {
     if (sink != 0u || !j) return FN_WRITE_ENTRY(sink, fmt, j);
     struct zfb_state *st = zfb_st();
@@ -894,4 +919,34 @@ uint32_t hook_write(uint32_t sink, uint32_t fmt, uint64_t j) {
     if (rem <= 1u)
         release_held(st, f);
     return out_st;
+}
+
+/* ---- Hook X: DCF remaining-shots plan expansion (BL 0x4087355C -> 0x4087E524) */
+ZFB_CAVE_B(hook_expand)
+void hook_expand(uint64_t plan, uint64_t out) {
+    const struct zfb_state *st = zfb_st();
+    if (plan == ZF_G_PLAN && in_modded_hsfc(st)) {
+        uint32_t qual = r32(ZF_DS_QUALITY);
+        if (qual <= 1u && r32(plan) == 1u) {
+            uint64_t cp[6];
+            for (uint32_t i = 0u; i < 6u; ++i)
+                cp[i] = r64(plan + 8ull * i);
+            uint64_t cp_va = (uint64_t)(uintptr_t)cp;
+            uint64_t nef_est = (uint64_t)payload_for(desired_rate_idx(st), ZF_RAW_W, ZF_RAW_H) + 0x100000ull;
+            if (qual == 0u) {
+                /* RAW+JPEG: keep file[0] as stock JPEG for Role 2 split check, add NEF as file[1] */
+                w32(cp_va + 0x08u, 2u);
+                w32(cp_va + 0x20u, 2u);
+                w64(cp_va + 0x28u, nef_est);
+            } else {
+                /* RAW-only: single NEF file */
+                w32(cp_va + 0x08u, 1u);
+                w32(cp_va + 0x10u, 2u);
+                w64(cp_va + 0x18u, nef_est);
+            }
+            FN_EXPAND(cp_va, out);
+            return;
+        }
+    }
+    FN_EXPAND(plan, out);
 }

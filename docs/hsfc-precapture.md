@@ -14,10 +14,10 @@ buffer in DRAM (Pool `0x3E`, 450 granules × `0x470400` B = 2.09 GB), decode it 
 encode the full-size L JPEG/HEIF and 640×424 / 1620×1080 previews, and then free the TicoRAW slot
 without writing a `.NEF`.
 
-`zf-burst` v0.4 intercepts that stock pipeline cleanly from two 12 KiB EL1 DRAM caves — **Cave A**
-(`0x4126D000..0x4126FFFF`, `entry.S` + `hsfc.c`) and **Cave B** (`0x41274000..0x41276FFF`,
-`nef.c`) — plus a single mutable state block allocated from `core.memory` (`0x38000` B, pointer
-stored at `0x4126D008`):
+`zf-burst` intercepts that stock pipeline cleanly from two 12 KiB EL1 DRAM caves — **Cave A**
+(`0x4126D000..0x4126FFFF`, `entry.S` + hot HSFC hooks) and **Cave B** (`0x41274000..0x41276FFF`,
+`nef.c` + Sink 0 NEF/DCF writer + Hook X `dcf_expand`) — plus a single mutable state block
+allocated from `core.memory` (`0x38000` B, pointer stored at `0x4126D008`):
 
 1. **Sensor readout & bit depth:** HSFC always runs on sensor lane 10 (`6064×4040`, 12-bit ADC
    direct stream into TENC). `zf-burst` **never** sets `RawAdBits` (`0x0600040A`) to `0` in C15 or
@@ -50,10 +50,11 @@ stored at `0x4126D008`):
      with origin `(1040, 692)`) are supported. `16:9` and `1:1` remain unavailable in HSFC. When
      Still tone mode is **HLG** (`0x06000F22 == 1`), the RAW path is refused and stock `.HIF` is
      written.
-   - **JPEG quality & size:** Image quality (`RAW`, `RAW+JPEG`, `JPEG`), JPEG grade (`Fine`,
-     `Normal`, `Basic`), and optimal-quality `★` follow the camera (`0x403B5828`, `0x40FDB278`,
-     `0x404F76A4`, `0x40E7376C`, and `REC_TABLE` callbacks). Companion JPEG size is fixed at **L**
-     in HSFC.
+   - **JPEG quality, size & remaining shots:** Image quality (`RAW`, `RAW+JPEG`, `JPEG`), JPEG grade
+     (`Fine`, `Normal`, `Basic`), and optimal-quality `★` follow the camera (`0x403B5828` scoped away
+     from `0x403A75D8`, `0x40FDB278`, `0x404F76A4`, `hook_hold` `0x40E6D6C8`, and `REC_TABLE`
+     callbacks). Companion JPEG size is fixed at **L** in HSFC. Hook X (`0x4087355C` → `0x4087E524`)
+     adjusts the DCF remaining-shots plan to reflect `.NEF` / `RAW + JPEG` file sizes.
 4. **Pre-capture (`0.1–1.0 s`) & menu grey-out:**
    - RW jump tables `0x0A02AE7498` / `0x0A02AE74B0` (pre-release) and `0x0A02AE7478` / `0x0A02AE7490`
      (post-release) compute `pre(fps, N) = (fps * N + 9) / 10` and `post(fps, opt) = (opt + 1) * fps`
@@ -79,7 +80,7 @@ stored at `0x4126D008`):
 ## Safety, disarm, and coexistence
 
 - **Default off:** `C15 + C30 mod` defaults to `Off (stock)` (`m=0`). On activation with `m=0`,
-  Caves A & B and the `core.memory` state block are staged with `armed = 0`, while all 18 `.text`
+  Caves A & B and the `core.memory` state block are staged with `armed = 0`, while all 19 `.text`
   sites, 17 `.data` pointers, and 6 `.data` words remain untouched stock.
 - **9-point HSFC busy guard:** Arming and disarming check all 8 firmware HSFC busy locations
   (`0x0A03CCB9F0`, `0x0A03CCBA18`, `0x0A03CCAE48`, `0x0A03CCE90C`, `0x0A03CCF264`, `0x0A03CCF270`,
@@ -87,7 +88,7 @@ stored at `0x4126D008`):
 - **Explicit `Off (stock)` restore:** Because current Fenestra `link81` builds do not deliver
   `FX_EVENT_STOP`, selecting `Off (stock)` clears `armed = 0` immediately, waits for two quiet
   polls ≥ 200 ms apart on the busy guard, and restores all 6 `.data` words, 17 `.data` pointers
-  (reverse order), 18 `.text` instructions (reverse order), and saved `d3` properties to stock.
+  (reverse order), 19 `.text` instructions (reverse order), and saved `d3` properties to stock.
 - **Cave coexistence:** Cave A (`0x4126D000..0x4126FFFF`) and Cave B (`0x41274000..0x41276FFF`)
   occupy unused, zero-filled pages of DRAM-backed code and are disjoint from
   [zf-topscreen](https://github.com/QHXWL/zf-topscreen) (`0x4127E000`). No hook site overlaps

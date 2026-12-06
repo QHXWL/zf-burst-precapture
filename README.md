@@ -51,12 +51,12 @@ Enable **C15 + C30 mod → `On (RAW, speed, precap)`** to unlock native-compatib
   | `6.0 bpp` | 6.0 bpp | ~18.4 MB | 112 frames |
   | `7.0 bpp` | 7.0 bpp | ~21.4 MB | 90 frames |
 
-- **FX & DX support, smooth `rXX` buffer readout, and live diagnostics:** supports FX (`6048×4032`) and DX (`3984×2656`), smooths the EVF/LCD `rXX` buffer counter while armed, reports live NEF/error counters on the Fenestra `Now` status row, and restores every firmware hook and `d3` setting cleanly when switched back to `Off (stock)`.
+- **FX & DX support, accurate remaining shots, smooth `rXX`, and live diagnostics:** supports FX (`6048×4032`) and DX (`3984×2656`), updates the camera's DCF remaining-shots counter for `.NEF` / `RAW + JPEG` size, smooths the EVF/LCD `rXX` buffer counter while armed, reports live NEF/error counters on the Fenestra `Now` status row, and restores every firmware hook and `d3` setting cleanly when switched back to `Off (stock)`.
 
 ### 2. H+ 12-Bit RAW at 14 / 15 / 16 fps (on by default)
 
-- **14 fps NEF with mechanical / EFCS shutter:** switches the Zf's hidden `RawAdBits` setting (`0x0600040A`) to 12-bit only while H+ is selected (restoring 14-bit everywhere else), unlocking the full JPEG burst rate for RAW and RAW + JPEG/HEIF.
-- **Optional 15 fps (`66 ms`) and 16 fps (`62 ms`) *H+ speed*:** also applies to JPEG / HEIF in H+.
+- **14 fps NEF with mechanical / EFCS shutter (on by default):** switches the Zf's hidden `RawAdBits` setting (`0x0600040A`) to 12-bit only while H+ is selected (restoring 14-bit everywhere else), unlocking the full JPEG burst rate for RAW and RAW + JPEG/HEIF.
+- **Optional 15 fps (`66 ms`) and 16 fps (`62 ms`) *H+ speed*:** applies across Mechanical, EFCS (up to EFCS's `1/2000 s` shutter limit), and Electronic shutter in H+ (and also applies to JPEG / HEIF in H+).
 
 Measured on a real Nikon Zf (H+, mechanical shutter, 12-bit NEF, from sub-second EXIF capture times):
 
@@ -89,7 +89,7 @@ The camera tops out around 16.4 fps (1/500 s) / 16.8 fps (1/2000 s) in H+, so in
   `v0.1.0-2-g67ca45f` (commit [`67ca45f`](https://github.com/WonderLantern/Fenestra/commit/67ca45f4a6d49a095ddf7ddb1dccd5954a56c780)), target `zf-c301`.
 - An exFAT memory card with the `FENESTRA` folder Fenestra uses.
 
-Before modifying anything, the module verifies every firmware preflight word (8 core words, the H+ interval table, and — for HSFC — Cave A/B translations and all 18 `.text` hook words, 17 `.data` pointers, and 6 `.data` words). Any mismatch leaves the affected subsystem inactive and untouched.
+Before modifying anything, the module verifies every firmware preflight word (8 core words, the H+ interval table, and — for HSFC — Cave A/B translations and all 19 `.text` hook words, 17 `.data` pointers, and 6 `.data` words). Any mismatch leaves the affected subsystem inactive and untouched.
 
 **Coexistence:** Caves A (`0x4126D000`) and B (`0x41274000`) use unused, zero-filled DRAM code pages and are disjoint from [zf-topscreen](https://github.com/QHXWL/zf-topscreen) (`0x4127E000`). `zf-topscreen` v0.4.0+ shows `zf-burst`'s H+ rate (`14`, `15`, `16`) in *Burst speed* mode, and `zf-topscreen` v0.5.1+ flashes `99` on the top LCD while the HSFC buffer exceeds 99 frames.
 
@@ -124,7 +124,7 @@ Page **Burst + Pre-capture** in the Fenestra menu (camera menu text is in Englis
 | **Post-release** | `Camera d3` (default), `Max`, `1 s`, `2 s`, or `3 s` (scaled to active fps while `d3` is greyed out) |
 | **Now** | Live status: active mode, H+ bit depth/interval, live NEF/error counts (`Live: 42 NEF, 0 err`), or active guard notices (`HLG: RAW off, HEIF only`, `16:9/1:1 off in C15/C30`, `C15/C30: JPG/HEIF is L`) |
 
-Settings persist across power-off in one small file, `FENESTRA/zfbs.sel`, backward-compatible with v0.1–v0.3:
+Settings persist across power-off in one small file, `FENESTRA/zfbs.sel`, backward-compatible with v0.1–v0.4:
 
 ```text
 zf-burst h=1 s=0 m=0 c=0 k=0 b=0 p=0 t=5 r=0 d=9 o=9
@@ -165,16 +165,16 @@ python3 tests/test_icons.py
 
 | Check | Result |
 |---|---|
-| Preflight, all 18 `.text` hook words, 17 `.data` pointers, 6 `.data` words, and zeroed Caves A/B verified against stock C 3.01 EG and Fenestra `link81` | passed |
+| Preflight, all 19 `.text` hook words, 17 `.data` pointers, 6 `.data` words, and zeroed Caves A/B (`8,920 B` / `9,104 B`) verified against stock C 3.01 EG and Fenestra `link81` | passed |
 | `.wlm` package validation for `zf-c301` (`relocations = 0`, `entry_abi = 1`) | passed |
 | Host unit test `tests/test_logic.c` (153 checks under ASan/UBSan): H+ & HSFC logic, Movie-mode & IPC fail-safes, alignment & cave disjointness, 15/20/25/30 fps pre/post counts, dual-card `two_lists` / Role 0–3 dispatch, `zfbs.sel` round-trip, cold-boot reload & legacy migration, live NEF/error counter formatting & CJK-safe UI validation, full simulated IPC boot/arm/busy-holdoff/200 ms quiet-gap restore/stop-mid-flow/live-hook fail-closed restart/foreign-word rejection | passed |
 | Host unit test `tests/test_nef.c` (3,425 checks under ASan/UBSan): strict `0x927C` MakerNote bounds, zero-copy VGA `PreviewIFD` + FHD `SubIFD[0]` segment layout, lens-agnostic `0xC7D5` + per-frame `f08` AWB & `f10` Auto WB, FX/DX/16:9/1:1 crops, 1.0–7.0 bpp TicoRAW tiers, C7D5 CRCs, MakerNote merge, truncation & corruption fuzzing | passed |
 | Host unit test `tests/test_icons.py` (4/4): analytic-geometry 72×36, 64×32, 68×36 8-bit grayscale PNG structure & reproducibility | passed |
-| `zf-qemu` v0.4 + `zf-topscreen` coexistence (`link81` Fenestra): boot (stock) → activate (`m=0`, Caves A & B staged, `armed=0`, all 35 sites + 6 `.data` words stock, `zf-topscreen` live) → `C15 + C30 mod = On` + `C15 speed = C20` (all 35 sites patched, `armed=1`, `0x0A02AE777C = 30`, `0x7022` icons) → `Off (stock)` (all 35 sites + 6 `.data` words restored to stock, `zf-topscreen` intact, `ZFBS.SEL` persisted, 0 serial faults) | passed |
+| `zf-qemu` + `zf-topscreen` coexistence (`link81` Fenestra, 5/5 phases): `boot` → `activate` (`m=0`, Cave A/B staged, `armed=0`, all 36 hook sites + 6 `.data` words stock, `zf-topscreen` live) → `cmod_on` + `c15_c20` (all 36 sites patched, `armed=1`, `0x0A02AE777C = 30`, `0x7022` icon) → `cmod_off` (all 36 sites + 6 `.data` words restored, `zf-topscreen` intact, `ZFBS.SEL` persisted, 0 serial faults) | passed |
 | Nikon Zf C 3.01 real camera — H+ 12-bit RAW at 14 / 15 / 16 fps (mechanical shutter) | passed (v0.2–v0.3) |
 | Nikon Zf C 3.01 real camera — C15 / C20 / C25 / C30 live `.NEF` + Fine★ `.JPG`, 0.5 s pre-capture, 98-frame continuous RAW burst, 2-card Role 2 (307/307 `.NEF` decoded, 140/140 Fine★ `.JPG` + VGA/FHD valid), and `ZFBS.SEL` persistence | passed (v0.4.0) |
 
-Not yet measured on a real camera: H+ rate with the electronic shutter, 15 / 16 fps with EFCS, DX/16:9/1:1 crops in HSFC, and HE★ / 6.0 / 7.0 bpp tiers on-camera (all verified in `test_nef.c` and `zf-qemu`).
+Not yet measured on a real camera: HSFC Hook X remaining-shots & `SubIFD[0]` FHD zoom on-camera, H+ rate with the electronic shutter, 15 / 16 fps with EFCS, DX/16:9/1:1 crops in HSFC, and HE★ / 6.0 / 7.0 bpp tiers on-camera (all verified in host tests and `zf-qemu`).
 
 ## Disclaimer
 

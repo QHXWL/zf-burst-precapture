@@ -50,12 +50,12 @@
   | `6.0 bpp` | 6.0 bpp | ~18.4 MB | 112 张 |
   | `7.0 bpp` | 7.0 bpp | ~21.4 MB | 90 张 |
 
-- **FX / DX 支持、平滑 `rXX` 缓冲显示与实时计数：** 支持 FX（`6048×4032`）和 DX（`3984×2656`），启用期间平滑 EVF/LCD 剩余缓冲计数 `rXX`，在 Fenestra 菜单 `Now` 行实时显示 NEF 写入/错误计数，切回 `Off (stock)` 时完整还原全部固件挂钩与 `d3` 设置。
+- **FX / DX 支持、准确剩余可拍张数、平滑 `rXX` 与实时计数：** 支持 FX（`6048×4032`）和 DX（`3984×2656`），按 `.NEF` / `RAW + JPEG` 体积更新相机 DCF 剩余张数计数，启用期间平滑 EVF/LCD 剩余缓冲计数 `rXX`，在 Fenestra 菜单 `Now` 行实时显示 NEF 写入/错误计数，切回 `Off (stock)` 时完整还原全部固件挂钩与 `d3` 设置。
 
 ### 2. H+ 12 位 RAW 14 / 15 / 16 fps（默认开启）
 
-- **机械快门 / 电子前帘快门 14 fps 拍 RAW：** 仅在选中 H+ 时把隐藏的 `RawAdBits`（`0x0600040A`）切为 12 位（其他所有模式保持 14 位），让 RAW 与 RAW + JPEG/HEIF 达到与 JPEG 相同的连拍速度。
-- **可选 15 fps（`66 ms`）与 16 fps（`62 ms`）*H+ speed*：** 同时作用于 H+ 下的 JPEG / HEIF。
+- **机械快门 / 电子前帘快门 14 fps 拍 RAW（默认开启）：** 仅在选中 H+ 时把隐藏的 `RawAdBits`（`0x0600040A`）切为 12 位（其他所有模式保持 14 位），让 RAW 与 RAW + JPEG/HEIF 达到与 JPEG 相同的连拍速度。
+- **可选 15 fps（`66 ms`）与 16 fps（`62 ms`）*H+ speed*：** 同时作用于 H+ 下的机械快门、电子前帘快门（最高受限于 EFCS 1/2000 秒快门上限）与电子快门，以及 H+ 下的 JPEG / HEIF。
 
 在尼康 Zf 真机上实测（H+，机械快门，12 位 NEF，按文件亚秒级 EXIF 拍摄时间计算）：
 
@@ -88,7 +88,7 @@ H+ 下相机最快约为 16.4 幅/秒（1/500 秒）或 16.8 幅/秒（1/2000 �
   `v0.1.0-2-g67ca45f`（提交 [`67ca45f`](https://github.com/WonderLantern/Fenestra/commit/67ca45f4a6d49a095ddf7ddb1dccd5954a56c780)），目标 `zf-c301`。
 - 一张 exFAT 格式、带有 Fenestra 使用的 `FENESTRA` 文件夹的存储卡。
 
-模块在做任何改动前都会逐项校验固件预检字（8 个核心字、H+ 间隔表，以及 HSFC 所需的 Cave A/B 映射和全部 18 条 `.text` 挂钩字、17 个 `.data` 指针和 6 个 `.data` 字）；任何一项不符，对应子系统都保持未激活状态且不改动相机。
+模块在做任何改动前都会逐项校验固件预检字（8 个核心字、H+ 间隔表，以及 HSFC 所需的 Cave A/B 映射和全部 19 条 `.text` 挂钩字、17 个 `.data` 指针和 6 个 `.data` 字）；任何一项不符，对应子系统都保持未激活状态且不改动相机。
 
 **模块共存：** Cave A（`0x4126D000`）和 Cave B（`0x41274000`）使用未使用的全零 DRAM 代码页，与 [zf-topscreen](https://github.com/QHXWL/zf-topscreen)（`0x4127E000`）完全不重叠。`zf-topscreen` v0.4.0+ 可在 *Burst speed* 模式显示 `zf-burst` 设定的 H+ 帧率（`14`、`15`、`16`），`zf-topscreen` v0.5.1+ 在半按缓冲超过 99 张时会在肩屏闪烁显示 `99`。
 
@@ -123,7 +123,7 @@ Fenestra 菜单中的 **Burst + Pre-capture** 页面（相机上的菜单文字�
 | **Post-release** | `Camera d3`（默认）、`Max`、`1 s`、`2 s` 或 `3 s`（在 `d3` 置灰期间按当前帧率缩放） |
 | **Now** | 实时状态：当前模式、H+ 位深/间隔、实时 NEF/错误计数（如 `Live: 42 NEF, 0 err`），或回退提示（`HLG: RAW off, HEIF only`、`16:9/1:1 off in C15/C30`、`C15/C30: JPG/HEIF is L`） |
 
-所有选项保存在单个小文件 `FENESTRA/zfbs.sel` 中，向后兼容 v0.1–v0.3：
+所有选项保存在单个小文件 `FENESTRA/zfbs.sel` 中，向后兼容 v0.1–v0.4：
 
 ```text
 zf-burst h=1 s=0 m=0 c=0 k=0 b=0 p=0 t=5 r=0 d=9 o=9
@@ -164,16 +164,16 @@ python3 tests/test_icons.py
 
 | 检查项 | 结果 |
 |---|---|
-| 预检字、全部 18 条 `.text` 挂钩、17 个 `.data` 指针、6 个 `.data` 字以及清零的 Cave A/B 在原厂 C 3.01 EG 与 Fenestra `link81` 中逐字核对 | 通过 |
+| 预检字、全部 19 条 `.text` 挂钩、17 个 `.data` 指针、6 个 `.data` 字以及清零的 Cave A/B（`8,920 B` / `9,104 B`）在原厂 C 3.01 EG 与 Fenestra `link81` 中逐字核对 | 通过 |
 | `zf-c301` 的 `.wlm` 包校验（`relocations = 0`、`entry_abi = 1`） | 通过 |
 | 主机单元测试 `tests/test_logic.c`（ASan/UBSan 下 153 项）：H+ 与 HSFC 逻辑、视频模式与 IPC 故障保护、对齐与代码洞不重叠、15/20/25/30 fps 预拍/后拍帧数、双卡 `two_lists` / 角色 0–3 分发、`zfbs.sel` 往返、冷启动重载与旧版迁移、实时 NEF/错误计数显示与全语言安全 UI 校验、完整模拟 IPC 启动/启用/忙碌保持/200 ms 静默窗口还原/中途停止/活挂钩重启拒写/异版固件拒绝 | 通过 |
 | 主机单元测试 `tests/test_nef.c`（ASan/UBSan 下 3,425 项）：严格 `0x927C` MakerNote 边界校验、零拷贝 VGA `PreviewIFD` + FHD `SubIFD[0]` 分段布局、去镜头硬编码 `0xC7D5` + 逐帧 `f08` 白平衡与 `f10` 自动白平衡、FX/DX/16:9/1:1 裁剪、1.0–7.0 bpp TicoRAW 档位、C7D5 CRC、MakerNote 合并、截断与随机破坏模糊测试 | 通过 |
 | 主机单元测试 `tests/test_icons.py`（4/4）：原创 72×36、64×32、68×36 8 位灰度 PNG 结构与可复现性 | 通过 |
-| `zf-qemu` v0.4 + `zf-topscreen` 共存测试（`link81` Fenestra）：启动（原厂）→ 激活（`m=0`，Cave A/B 就位，`armed=0`，35 处挂钩 + 6 个 `.data` 字保持原厂，`zf-topscreen` 生效）→ `C15 + C30 mod = On` + `C15 speed = C20`（35 处挂钩生效，`armed=1`，`0x0A02AE777C = 30`，`0x7022` 图标）→ `Off (stock)`（全部 35 处挂钩 + 6 个 `.data` 字完整还原，`zf-topscreen` 完好，`ZFBS.SEL` 持久化，串口 0 异常） | 通过 |
+| `zf-qemu` + `zf-topscreen` 共存测试（`link81` Fenestra，5/5 阶段）：`boot` → `activate`（`m=0`，Cave A/B 就位，`armed=0`，36 处挂钩 + 6 个 `.data` 字保持原厂，`zf-topscreen` 生效）→ `cmod_on` + `c15_c20`（全部 36 处挂钩生效，`armed=1`，`0x0A02AE777C = 30`，`0x7022` 图标）→ `cmod_off`（全部 36 处挂钩 + 6 个 `.data` 字完整还原，`zf-topscreen` 完好，`ZFBS.SEL` 持久化，串口 0 异常） | 通过 |
 | 尼康 Zf C 3.01 真机 —— H+ 12 位 RAW 14 / 15 / 16 幅/秒（机械快门） | 通过（v0.2–v0.3） |
 | 尼康 Zf C 3.01 真机 —— C15 / C20 / C25 / C30 实时 `.NEF` + 精细★ `.JPG`、0.5 秒预拍、98 张连续 RAW 连拍、双卡角色 2（307/307 `.NEF` 解码通过、140/140 精细★ `.JPG` 及 VGA/FHD 预览完整）与 `ZFBS.SEL` 持久化 | 通过（v0.4.0） |
 
-尚未在真机上实测：H+ 电子快门速度、电子前帘快门下的 15 / 16 幅/秒、HSFC 下的 DX/16:9/1:1 裁剪以及 HE★ / 6.0 / 7.0 bpp 码率档位（均已通过 `test_nef.c` 与 `zf-qemu` 验证）。
+尚未在真机上实测：HSFC Hook X 剩余张数与 `SubIFD[0]` FHD 缩放实测、H+ 电子快门速度、电子前帘快门下的 15 / 16 幅/秒、HSFC 下的 DX/16:9/1:1 裁剪以及 HE★ / 6.0 / 7.0 bpp 码率档位（均已通过主机单元测试与 `zf-qemu` 验证）。
 
 ## 免责声明
 

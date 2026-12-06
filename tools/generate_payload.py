@@ -44,8 +44,8 @@ DEFAULTS = {
     "STOCK_FRAC17": 0x41136E60,
 }
 
-# Ordered 0..17 (18 hooks): install 0 -> 17 (readers/teardown/hold/writer before producers/submit);
-# restore 17 -> 0 (submit/producers before readers/teardown).
+# Ordered 0..18 (19 hooks): install 0 -> 18 (readers/teardown/hold/writer before producers/submit);
+# restore 18 -> 0 (submit/producers before readers/teardown).
 TEXT_HOOKS = [
     ("icon_index",   0x40338A1C, 0xD284CF09, "B",  "t_icon_index"),
     ("icon_value",   0x40338AEC, 0xD284CF08, "B",  "t_icon_value"),
@@ -61,6 +61,7 @@ TEXT_HOOKS = [
     ("tdec_start",   0x40E6D648, 0x97FF7F24, "BL", "t_hook_d"),
     ("ready_margin", 0x40F5E5B8, 0x97FC1FFD, "BL", "t_hook_r"),
     ("buf_pub",      0x40F60C64, 0x9400017E, "BL", "t_hook_buf_pub"),
+    ("dcf_expand",   0x4087355C, 0x94002BF2, "BL", "t_hook_expand"),
     ("r_teardown",   0x40E68920, 0xF81D0FF6, "B",  "p_teardown"),
     ("ring_hold",    0x40E6D6C8, 0x9406AB5F, "BL", "t_hook_hold"),
     ("sink0_write",  0x40E67CB4, 0x97E18B45, "BL", "t_hook_write"),
@@ -127,6 +128,7 @@ CALLEE_PREFLIGHT = [
     (0x406A7438, 0xA9BD5BF7),  # CB_OCODE
     (0x406A7514, 0xB9404428),  # CB_STAR
     (0x406A7B0C, 0xA9BD5BF7),  # CB_MODE
+    (0x4087E524, 0xA9BE53F5),  # EXPAND
 ]
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -158,6 +160,7 @@ SECTIONS {{
 
     .cave_b {CAVE_B_VA:#x} : ALIGN(8) {{
         nef.o(.text .text.* .rodata .rodata.*)
+        *(.cave_b .cave_b.*)
         . = ALIGN(8);
     }} > CAVE_B
 

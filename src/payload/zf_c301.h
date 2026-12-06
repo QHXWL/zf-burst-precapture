@@ -60,9 +60,11 @@
 #define ZF_FN_DCF_GET        0x40869504ull   /* (id) -> fo */
 #define ZF_FN_DCF_PUT        0x408696A0ull   /* (fo) */
 #define ZF_FN_BUF_PUBLISH    0x40F6125Cull   /* (disp, arg1) -> u64 */
+#define ZF_FN_EXPAND         0x4087E524ULL   /* (plan, out) -> void, entry 0xA9BE53F5 */
 #define ZF_DB_OK             0x04350080u
 #define ZF_G_CREATE_LOCK     0x0A049E6BE8ull
 #define ZF_G_DB              0x0A049E6CF0ull /* [0] SD, [1] microSD */
+#define ZF_G_PLAN            0x0A04A05BE8ULL /* DCF remaining-shots plan (0x30 B for 1 shot) */
 #define ZF_G_ROLE            0x0A04A05DBCull /* 0 overflow, 1 backup, 2 RAW pri + JPEG sec, 3 JPEG + JPEG */
 #define ZF_G_PRIMARY         0x0A04A05DC0ull
 #define ZF_G_WRITER_JOB      0x0A03C967F8ull /* +0x18 R, +0xBC entries left */
@@ -87,6 +89,7 @@
 #define ZF_STOCK_POST_C15    0x40F5DED0ull
 #define ZF_STOCK_FRAC8       0x41136EA8ull
 #define ZF_STOCK_FRAC17      0x41136E60ull
+#define ZF_LR_PRED_0X2F      0x403A75D8ULL
 #define ZF_C15_TARGET        0x0A02AE777Cull /* stage-2 C15 target fps (stock 15) */
 
 /* ---- menus / icons / text */

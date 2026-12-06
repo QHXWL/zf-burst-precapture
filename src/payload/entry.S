@@ -107,8 +107,8 @@ zfb_head:
         CALL_THUNK t_hook_r,       hook_r          /* BL 0x40F5E5B8: ready-gate margin */
         CALL_THUNK t_hook_write,   hook_write      /* BL 0x40E67CB4: Sink 0 write */
         CALL_THUNK t_hook_d3rule,  hook_d3rule     /* BL 0x405230B0: d3 row rule */
-        CALL_THUNK t_hook_g,       hook_g          /* BL 0x403B5828: Pred 0x2F (Image quality unlock) */
         CALL_THUNK t_hook_buf_pub, hook_buf_pub    /* BL 0x40F60C64: HSFC rXX publish */
+        CALL_THUNK t_hook_expand,  hook_expand     /* BL 0x4087355C: DCF expand (HSFC RAW remaining shots) */
         CALL_THUNK t_hook_s,       hook_s          /* B  0x41018448: ring slot size getter (replaced) */
         CALL_THUNK t_pre_c30,      pre_count_c30   /* .data 0x0A02AE7498 */
         CALL_THUNK t_pre_c15,      pre_count_c15   /* .data 0x0A02AE74B0 */
@@ -157,6 +157,40 @@ t_hook_hold:
         add     sp, sp, #0xa0
         ret
         .size t_hook_hold, . - t_hook_hold
+
+/* ---- BL 0x403B5828: is_hsfc_photo_active prop_get(0x1F26); passes (w0=dsid, x1=caller_lr from [old_sp,#0x18]) */
+        .global t_hook_g
+        .type t_hook_g, %function
+t_hook_g:
+        sub     sp, sp, #0xa0
+        stp     x29, x30, [sp, #0x00]
+        stp     x1, x2, [sp, #0x10]
+        stp     x3, x4, [sp, #0x20]
+        stp     x5, x6, [sp, #0x30]
+        stp     x7, x8, [sp, #0x40]
+        stp     x9, x10, [sp, #0x50]
+        stp     x11, x12, [sp, #0x60]
+        stp     x13, x14, [sp, #0x70]
+        stp     x15, x16, [sp, #0x80]
+        mrs     x9, nzcv
+        stp     x17, x9, [sp, #0x90]
+        ldr     x9, [sp, #0x50]
+        ldr     x1, [sp, #0xb8]         /* caller LR at [old_sp, #0x18] in 0x403B5810 frame */
+        bl      hook_g
+        ldp     x17, x9, [sp, #0x90]
+        msr     nzcv, x9
+        ldp     x15, x16, [sp, #0x80]
+        ldp     x13, x14, [sp, #0x70]
+        ldp     x11, x12, [sp, #0x60]
+        ldp     x9, x10, [sp, #0x50]
+        ldp     x7, x8, [sp, #0x40]
+        ldp     x5, x6, [sp, #0x30]
+        ldp     x3, x4, [sp, #0x20]
+        ldp     x1, x2, [sp, #0x10]
+        ldp     x29, x30, [sp, #0x00]
+        add     sp, sp, #0xa0
+        ret
+        .size t_hook_g, . - t_hook_g
 
 /* ---- pre thunks */
         PRE_THUNK p_submit,   submit_pre,   0xD101C3FF, CONT_SUBMIT     /* 0x40F5AA70 sub sp,sp,#0x70 */

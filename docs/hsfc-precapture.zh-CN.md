@@ -12,9 +12,10 @@
 （Pool `0x3E`，450 个粒度 × `0x470400` 字节 = 2.09 GB），再解码为 YUV 编码全尺寸 L
 JPEG/HEIF 和 640×424 / 1620×1080 预览图，然后直接释放 TicoRAW 槽位，不写出 `.NEF`。
 
-`zf-burst` v0.4 使用两块 12 KiB EL1 DRAM 代码洞——**Cave A**（`0x4126D000..0x4126FFFF`，
-`entry.S` + `hsfc.c`）与 **Cave B**（`0x41274000..0x41276FFF`，`nef.c`）——以及一块从
-`core.memory` 分配的可变状态块（`0x38000` 字节，指针存放在 `0x4126D008`）接入该管线：
+`zf-burst` 使用两块 12 KiB EL1 DRAM 代码洞——**Cave A**（`0x4126D000..0x4126FFFF`，
+`entry.S` + 热路径 HSFC 挂钩）与 **Cave B**（`0x41274000..0x41276FFF`，`nef.c` + Sink 0 NEF/DCF
+写入器 + Hook X `dcf_expand`）——以及一块从 `core.memory` 分配的可变状态块（`0x38000` 字节，指针存放在
+`0x4126D008`）接入该管线：
 
 1. **传感器读出与位深：** HSFC 始终使用传感器 10 号通道（`6064×4040`，12 位 ADC 直连
    TENC）。`zf-burst` **绝不**在 C15/C30 下把 `RawAdBits`（`0x0600040A`）设为 `0`——那样
@@ -43,9 +44,11 @@ JPEG/HEIF 和 640×424 / 1620×1080 预览图，然后直接释放 TicoRAW 槽�
    - **影像区域与 HLG：** 支持 FX（`6048×4032`）和 DX（从 `6064×4040` 条带以 `(1040, 692)`
      裁剪出 `3984×2656`）。`16:9` 与 `1:1` 在 HSFC 中保持不可选。静止图像色调模式为 **HLG**
      （`0x06000F22 == 1`）时拒绝 RAW 路径，回退为原厂 `.HIF`。
-   - **JPEG 画质与尺寸：** 文件类型（`RAW`、`RAW+JPEG`、`JPEG`）、JPEG 精细度（`Fine`、
-     `Normal`、`Basic`）与画质优先 `★` 跟随相机（`0x403B5828`、`0x40FDB278`、`0x404F76A4`、
-     `0x40E7376C` 及 `REC_TABLE` 回调）。HSFC 下的伴生 JPEG 尺寸固定为 **L**。
+   - **JPEG 画质、尺寸与剩余可拍张数：** 文件类型（`RAW`、`RAW+JPEG`、`JPEG`）、JPEG 精细度
+     （`Fine`、`Normal`、`Basic`）与画质优先 `★` 跟随相机（`0x403B5828` 排除调用方 `0x403A75D8`、
+     `0x40FDB278`、`0x404F76A4`、`hook_hold` `0x40E6D6C8` 及 `REC_TABLE` 回调）。HSFC 下的伴生
+     JPEG 尺寸固定为 **L**。Hook X（`0x4087355C` → `0x4087E524`）按 `.NEF` / `RAW + JPEG` 实际体积
+     更新 DCF 剩余可拍张数计划。
 4. **预拍（`0.1–1.0 s`）与菜单置灰：**
    - 可写跳转表 `0x0A02AE7498` / `0x0A02AE74B0`（预拍）和 `0x0A02AE7478` / `0x0A02AE7490`
      （后拍）按 15 / 20 / 25 / 30 fps 计算 `pre(fps, N) = (fps * N + 9) / 10` 与
@@ -70,14 +73,14 @@ JPEG/HEIF 和 640×424 / 1620×1080 预览图，然后直接释放 TicoRAW 槽�
 ## 安全机制、关闭还原与共存
 
 - **默认关闭：** `C15 + C30 mod` 默认值为 `Off (stock)`（`m=0`）。激活时若 `m=0`，仅预先上传
-  Cave A/B 并建立 `armed = 0` 的状态块，全部 18 处 `.text`、17 处 `.data` 指针和 6 处 `.data`
+  Cave A/B 并建立 `armed = 0` 的状态块，全部 19 处 `.text`、17 处 `.data` 指针和 6 处 `.data`
   标量均保持原厂未动。
 - **9 点 HSFC 忙碌保护：** 启用与停用前均检查固件 8 处 HSFC 状态字（`0x0A03CCB9F0`、
   `0x0A03CCBA18`、`0x0A03CCAE48`、`0x0A03CCE90C`、`0x0A03CCF264`、`0x0A03CCF270`、
   `0x0A03C967F8`、`0x0A0341C9EC` 高字节）及模块自身的 `kept | tracked` 计数。
 - **显式 `Off (stock)` 还原：** 由于当前 Fenestra `link81` 核心不会派发 `FX_EVENT_STOP`，选择
   `Off (stock)` 会先立即写 `armed = 0`，等待忙碌保护连续两次空闲（间隔 ≥ 200 ms），再按逆序
-  将全部 6 个 `.data` 字、17 个 `.data` 指针、18 条 `.text` 指令和保存的 `d3` 属性完整还原为原厂。
+  将全部 6 个 `.data` 字、17 个 `.data` 指针、19 条 `.text` 指令和保存的 `d3` 属性完整还原为原厂。
 - **代码洞共存：** Cave A（`0x4126D000..0x4126FFFF`）与 Cave B（`0x41274000..0x41276FFF`）
   使用未使用的全零 DRAM 代码页，与 [zf-topscreen](https://github.com/QHXWL/zf-topscreen)
   （`0x4127E000`）完全不重叠，挂钩点与 Fenestra `link81` 及 `zf-topscreen` 零冲突。
