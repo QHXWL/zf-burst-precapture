@@ -66,6 +66,13 @@ static int sim_has_ev;
 static uint32_t sim_clean_count, sim_isync_count, sim_cave_uploads;
 static FxServiceExchange sim_ex;
 
+/* Fault-injection controls for targeted failure tests */
+static uint64_t sim_fail_read_va, sim_fail_write_pa;
+static uint32_t sim_fail_read_cnt, sim_fail_write_cnt;
+static uint32_t sim_fail_ds_get_id, sim_fail_ds_get_cnt;
+static uint32_t sim_fail_ds_set_id, sim_fail_ds_set_cnt;
+static uint32_t sim_fail_file_write_cnt, sim_fail_open_files, sim_fail_open_mem, sim_busy_once;
+
 static uint64_t sim_va_to_pa(uint64_t va) {
     if (va >= UINT64_C(0x40c00000) && va < UINT64_C(0x41600000))
         return UINT64_C(0x0a16600000) + (va - UINT64_C(0x40c00000));
@@ -138,14 +145,15 @@ static uint64_t sim_read_pa(uint64_t pa, uint32_t bytes) {
 static void sim_reset_module_globals(void) {
     memset(&client, 0, sizeof(client));
     memset(&sim_ex, 0, sizeof(sim_ex));
-    stage = 0u; stopping = 0u; pre_i = 0u; ui_caps = 0u; ui_i = 0u; idle = 0u;
-    refresh_ui = 0u; save_pending = 0u; save_tries = 0u;
+    stage = 0u; stopping = 0u; stop_timed_out = 0u; pre_i = 0u; ui_caps = 0u; ui_i = 0u; idle = 0u;
+    refresh_ui = 0u; save_pending = 0u; save_tries = 0u; save_ok = 0u;
     get_h = set_h = mach_h = trans_h = files_h = file_h = page_pa = 0u;
     mem_h = path_buf = path_addr = rm_h = 0u;
     state_buf = state_addr = ca_h = cb_h = ca_pa = cb_pa = probe_pa = 0u;
     on = 1u; sp = 0u; hm = 0u; c15 = 0u; c30 = 0u; rc = 0u; pm = 0u; pt = 5u; pr = 0u;
     orig_d3 = 9u; orig_post = 9u;
-    rel_a = 0xffffffffu; rel_b = 0xffffffffu; bits = 0xffffffffu; set_count = 0u;
+    rel_a = 0xffffffffu; rel_b = 0xffffffffu; photo_movie = 0u; bits = 0xffffffffu; set_count = 0u;
+    last_want_bits = 0xffffffffu; err_fatal = 0u; poll_read_err = 0u;
     info_rd[0] = 3u; info_rd[1] = 0u; info_rd[2] = 0u; info_rd[3] = 0u;
     stat_nef = stat_fail = shown_nef = shown_fail = 0u;
     stat_err = shown_err = 0;
@@ -179,6 +187,11 @@ static void sim_init_stock_fw(void) {
     sim_bits_zero_in_hsfc = 0u;
     sim_has_ev = 0;
     sim_clean_count = sim_isync_count = sim_cave_uploads = 0u;
+    sim_fail_read_va = sim_fail_write_pa = 0u;
+    sim_fail_read_cnt = sim_fail_write_cnt = 0u;
+    sim_fail_ds_get_id = sim_fail_ds_get_cnt = 0u;
+    sim_fail_ds_set_id = sim_fail_ds_set_cnt = 0u;
+    sim_fail_file_write_cnt = sim_fail_open_files = sim_fail_open_mem = sim_busy_once = 0u;
 
     for (unsigned i = 0; i < NPRE; ++i)
         sim_write_pa(sim_va_to_pa(k_pre_va[i]), k_pre_val[i], 4u);
@@ -191,9 +204,10 @@ static void sim_init_stock_fw(void) {
     for (unsigned i = 0; i < ZFB_DATA_WORD_COUNT; ++i)
         sim_write_pa(sim_va_to_pa(zfb_dword_va[i]), zfb_dword_orig[i], 4u);
 
-    /* Default camera state: C15 (rel_a=1, rel_b=6), RAW+Fine (qual=0), L, FX, SDR */
+    /* Default camera state: C15 (rel_a=1, rel_b=6, photo=0), RAW+Fine (qual=0), L, FX, SDR */
     sim_write_pa(REL_A_VA, 1u, 8u);
     sim_write_pa(REL_B_VA, (uint64_t)6u << 32, 8u);
+    sim_write_pa(ZF_PHOTO_MOVIE, 0u, 4u);
     sim_write_pa(ZF_DS_QUALITY, 0u, 4u);
     sim_write_pa(ZF_DS_SIZE, 0u, 4u);
     sim_write_pa(ZF_DS_AREA, 0u, 4u);
@@ -205,6 +219,7 @@ static void sim_init_stock_fw(void) {
 static void sim_service_req(const FxServiceRequest *q, FxServiceReply *r) {
     memset(r, 0, sizeof(*r));
     r->sequence = q->sequence;
+    if (sim_busy_once) { sim_busy_once = 0u; r->result = FX_BUSY; return; }
     r->result = FX_OK;
 
     if (q->operation == FX_S_UI) {
@@ -236,8 +251,8 @@ static void sim_service_req(const FxServiceRequest *q, FxServiceReply *r) {
         const char *nm = (const char *)q->data;
         if (strcmp(nm, "core.machine") == 0) r->value[0] = H_MACH;
         else if (strcmp(nm, "core.translation") == 0) r->value[0] = H_TRANS;
-        else if (strcmp(nm, "card.files") == 0) r->value[0] = H_FILES;
-        else if (strcmp(nm, "core.memory") == 0) r->value[0] = H_MEM;
+        else if (strcmp(nm, "card.files") == 0) { if (sim_fail_open_files) r->result = FX_ARGUMENT; else r->value[0] = H_FILES; }
+        else if (strcmp(nm, "core.memory") == 0) { if (sim_fail_open_mem) r->result = FX_ARGUMENT; else r->value[0] = H_MEM; }
         else if (strcmp(nm, "zf.burst.dsget") == 0) r->value[0] = H_GET;
         else if (strcmp(nm, "zf.burst.dsset") == 0) r->value[0] = H_SET;
         else if (strcmp(nm, "zf.burst.rm") == 0) r->value[0] = H_RM;
@@ -259,8 +274,13 @@ static void sim_service_req(const FxServiceRequest *q, FxServiceReply *r) {
         memcpy(&mr, q->data, sizeof(mr));
         const uint64_t pa = sim_va_to_pa(mr.address);
         if (!pa) { r->result = FX_ARGUMENT; return; }
-        if (sub == FX_MACHINE_READ) r->value[0] = sim_read_pa(pa, mr.bytes);
-        else if (sub == FX_MACHINE_WRITE) sim_write_pa(pa, mr.value, mr.bytes);
+        if (sub == FX_MACHINE_READ) {
+            if (sim_fail_read_cnt && mr.address == sim_fail_read_va) { --sim_fail_read_cnt; r->result = FX_ARGUMENT; return; }
+            r->value[0] = sim_read_pa(pa, mr.bytes);
+        } else if (sub == FX_MACHINE_WRITE) {
+            if (sim_fail_write_cnt && pa == sim_fail_write_pa) { --sim_fail_write_cnt; r->result = FX_ARGUMENT; return; }
+            sim_write_pa(pa, mr.value, mr.bytes);
+        }
         else if (sub == FX_MACHINE_CLEAN) ++sim_clean_count;
         else if (sub == FX_MACHINE_INSTRUCTIONS) ++sim_isync_count;
         return;
@@ -313,6 +333,7 @@ static void sim_service_req(const FxServiceRequest *q, FxServiceReply *r) {
             r->bytes = n;
             memcpy(r->data, sim_saved_sel, n);
         } else if (sub == FX_FILE_WRITE) {
+            if (sim_fail_file_write_cnt) { --sim_fail_file_write_cnt; r->result = FX_ARGUMENT; return; }
             const uint32_t n = fr.bytes < sizeof(sim_saved_sel) - 1u ? fr.bytes : (uint32_t)sizeof(sim_saved_sel) - 1u;
             memcpy(sim_saved_sel, q->data + sizeof(fr), n);
             sim_saved_sel[n] = '\0';
@@ -323,10 +344,12 @@ static void sim_service_req(const FxServiceRequest *q, FxServiceReply *r) {
         uint64_t ca[8];
         memcpy(ca, q->data, sizeof(ca));
         if (h == H_GET) {
+            if (sim_fail_ds_get_cnt && (uint32_t)ca[0] == sim_fail_ds_get_id) { --sim_fail_ds_get_cnt; r->result = FX_ARGUMENT; return; }
             if (ca[0] == DS_RAW_AD_BITS) r->value[0] = sim_ds_bits;
             else if (ca[0] == DS_PRE_BURST) r->value[0] = sim_ds_d3;
             else if (ca[0] == DS_POST_BURST) r->value[0] = sim_ds_post;
         } else if (h == H_SET) {
+            if (sim_fail_ds_set_cnt && (uint32_t)ca[0] == sim_fail_ds_set_id) { --sim_fail_ds_set_cnt; r->result = FX_ARGUMENT; return; }
             if (ca[0] == DS_RAW_AD_BITS) {
                 sim_ds_bits = (uint32_t)ca[1];
                 const uint64_t rb = sim_read_pa(REL_B_VA, 8u) >> 32;
@@ -365,6 +388,84 @@ static void sim_run_until_idle(uint64_t *now_ms, uint32_t ev_kind, uint32_t max_
         }
         sim_service_req(&sim_ex.request, &sim_ex.reply);
         *now_ms += 1u;
+    }
+}
+
+static void sim_run_one_pass(uint64_t *now_ms, uint32_t ev_kind, uint32_t max_steps) {
+    FxServiceModule api;
+    memset(&api, 0, sizeof(api));
+    api.base.bytes = sizeof(api);
+    api.service_abi = FX_SERVICE_ABI;
+    api.owner = 1u;
+    api.generation = 1u;
+    api.capabilities = FX_SDK_CAPS;
+    api.exchange = &sim_ex;
+    api.event = ev_kind;
+
+    int left_idle = 0;
+    for (uint32_t step = 0u; step < max_steps; ++step) {
+        if (client.pending && sim_ex.reply.sequence != client.pending) {
+            sim_service_req(&sim_ex.request, &sim_ex.reply);
+        }
+        api.time_ms = *now_ms;
+        (void)fenestra_module_entry(&api.base);
+        api.event = FX_EVENT_TICK;
+        if (stage != ST_IDLE) left_idle = 1;
+        if (stage == ST_DONE || !client.pending) break;
+        const int is_ui_poll = (sim_ex.request.operation == FX_S_UI && sim_ex.request.arg[0] == FX_UI_POLL);
+        if (left_idle && is_ui_poll && !sim_has_ev && !save_pending && !refresh_ui) break;
+        sim_service_req(&sim_ex.request, &sim_ex.reply);
+        *now_ms += 1u;
+    }
+}
+
+static int sim_run_until_stage(uint64_t *now_ms, uint32_t ev_kind, uint32_t target_stage, uint32_t max_steps) {
+    FxServiceModule api;
+    memset(&api, 0, sizeof(api));
+    api.base.bytes = sizeof(api);
+    api.service_abi = FX_SERVICE_ABI;
+    api.owner = 1u;
+    api.generation = 1u;
+    api.capabilities = FX_SDK_CAPS;
+    api.exchange = &sim_ex;
+    api.event = ev_kind;
+
+    for (uint32_t step = 0u; step < max_steps; ++step) {
+        if (client.pending && sim_ex.reply.sequence != client.pending) {
+            sim_service_req(&sim_ex.request, &sim_ex.reply);
+        }
+        api.time_ms = *now_ms;
+        (void)fenestra_module_entry(&api.base);
+        api.event = FX_EVENT_TICK;
+        if (stage == target_stage && client.pending) return 1;
+        if (stage == ST_DONE || !client.pending) break;
+        sim_service_req(&sim_ex.request, &sim_ex.reply);
+        *now_ms += 1u;
+    }
+    return stage == target_stage;
+}
+
+static void sim_run_to_stop_done(uint64_t *now_ms, uint32_t max_steps) {
+    FxServiceModule api;
+    memset(&api, 0, sizeof(api));
+    api.base.bytes = sizeof(api);
+    api.service_abi = FX_SERVICE_ABI;
+    api.owner = 1u;
+    api.generation = 1u;
+    api.capabilities = FX_SDK_CAPS;
+    api.exchange = &sim_ex;
+    api.event = FX_EVENT_STOP;
+
+    for (uint32_t step = 0u; step < max_steps; ++step) {
+        if (client.pending && sim_ex.reply.sequence != client.pending) {
+            sim_service_req(&sim_ex.request, &sim_ex.reply);
+        }
+        api.time_ms = *now_ms;
+        (void)fenestra_module_entry(&api.base);
+        api.event = FX_EVENT_TICK;
+        if (stage == ST_DONE) break;
+        if (client.pending) sim_service_req(&sim_ex.request, &sim_ex.reply);
+        *now_ms += 10u;
     }
 }
 
@@ -707,6 +808,369 @@ int main(void) {
        (uint32_t)sim_read_pa(SIM_STATE_VA + offsetof(struct zfb_state, flags), 4u) == (ZFB_F_RAWMOD | ZFB_F_GRADE) &&
        sim_ds_d3 == 3u && sim_ds_post == 0u && (uint32_t)cur[0] == 62u,
        "cold boot zfbs.sel reload installs hooks, arms RAW+speed+precap, syncs d3/post & H+ 16 fps");
+
+    /* 7a. P0-3: Hot-restart with live hooks & reuse_state==0 fails closed and NEVER overwrites Cave A/B */
+    {
+        /* Currently hooks are installed from 6f; corrupt Cave A version word so reuse_state stays 0 */
+        const uint64_t ca_pa0 = sim_va_to_pa(ZFB_CAVE_A_VA);
+        sim_write_pa(ca_pa0 + 4u, ZFB_PAYLOAD_VERSION + 1u, 4u);
+        const uint32_t uploads_before = sim_cave_uploads;
+        sim_reset_module_globals();
+        now_ms += 500u;
+        sim_run_until_idle(&now_ms, FX_EVENT_INIT, 4000u);
+        ok(reuse_state == 0u && hsfc_ok == 0u && caves_ready == 0u,
+           "P0-3: live hooks with reuse_state==0 fails closed (hsfc_ok=0, caves_ready=0)");
+        ok(hsfc_err && strcmp(hsfc_err, "Live hooks: reboot") == 0 && drawable(hsfc_err),
+           "P0-3: live hooks fail-closed error string <=27 chars & CJK-safe");
+        ok(sim_cave_uploads == uploads_before,
+           "P0-3: Cave A/B NEVER overwritten while hooks are live");
+    }
+
+    /* 7b. P1-2: 100x H+ <-> non-H+ toggles never trip set_count; transient err clears; fatal err stays */
+    {
+        sim_reset_module_globals();
+        sim_init_stock_fw();
+        now_ms = 10000u;
+        sim_run_until_idle(&now_ms, FX_EVENT_INIT, 4000u);
+        int all_toggles_ok = 1;
+        for (unsigned iter = 0; iter < 100u; ++iter) {
+            /* Switch to H+ (12-bit -> 0) */
+            sim_write_pa(REL_B_VA, (uint64_t)2u << 32, 8u);
+            for (unsigned p = 0; p < POLL_EVERY + 1u; ++p) sim_run_until_idle(&now_ms, FX_EVENT_TICK, 500u);
+            if (sim_ds_bits != 0u || err != 0 || set_count != 0u) { all_toggles_ok = 0; break; }
+            /* Switch to CH (14-bit -> 1) */
+            sim_write_pa(REL_B_VA, (uint64_t)1u << 32, 8u);
+            for (unsigned p = 0; p < POLL_EVERY + 1u; ++p) sim_run_until_idle(&now_ms, FX_EVENT_TICK, 500u);
+            if (sim_ds_bits != 1u || err != 0 || set_count != 0u) { all_toggles_ok = 0; break; }
+        }
+        ok(all_toggles_ok, "P1-2: 100x H+ <-> CH toggles (200 sets) never trip RawAdBits set_count");
+
+        /* ST_REL_A read error fails safe to 14-bit (RawAdBits=1), sets transient err, then clears on next clean poll */
+        sim_write_pa(REL_B_VA, (uint64_t)2u << 32, 8u);
+        for (unsigned p = 0; p < POLL_EVERY + 1u; ++p) sim_run_until_idle(&now_ms, FX_EVENT_TICK, 500u);
+        ok(sim_ds_bits == 0u && err == 0, "P1-2/3: in H+ with 12-bit active before ST_REL_A fault");
+        sim_fail_read_va = REL_A_VA; sim_fail_read_cnt = 1u;
+        for (unsigned p = 0; p < POLL_EVERY + 1u; ++p) sim_run_until_idle(&now_ms, FX_EVENT_TICK, 500u);
+        ok(sim_ds_bits == 1u && err != 0, "P1-3: ST_REL_A failure restores RawAdBits=1 (fail-safe) & sets transient err");
+        for (unsigned p = 0; p < POLL_EVERY + 1u; ++p) sim_run_until_idle(&now_ms, FX_EVENT_TICK, 500u);
+        ok(sim_ds_bits == 0u && err == 0, "P1-2: transient mode-read err auto-clears on next clean poll");
+
+        /* Fatal preflight error stays sticky */
+        sim_reset_module_globals();
+        sim_init_stock_fw();
+        sim_write_pa(sim_va_to_pa(k_pre_va[0]), 0xdeadbeefu, 4u);
+        now_ms += 100u;
+        sim_run_until_idle(&now_ms, FX_EVENT_INIT, 4000u);
+        ok(err != 0 && err_fatal == 1u && strcmp(err, "Wrong firmware, inactive") == 0,
+           "P1-2: fatal preflight error remains set & err_fatal==1");
+    }
+
+    /* 7c. P1-3: Movie mode (ZF_PHOTO_MOVIE==1) forces RawAdBits=1 & hides H+ status; B&W (2) keeps H+ */
+    {
+        sim_reset_module_globals();
+        sim_init_stock_fw();
+        sim_write_pa(REL_B_VA, (uint64_t)2u << 32, 8u); /* H+ */
+        sim_write_pa(ZF_PHOTO_MOVIE, 0u, 4u);
+        now_ms = 12000u;
+        sim_run_until_idle(&now_ms, FX_EVENT_INIT, 4000u);
+        ok(sim_ds_bits == 0u && strncmp(sim_controls[UI_STATUS].text, "H+, 12-bit", 10) == 0,
+           "P1-3 Movie: H+ photo mode sets RawAdBits=0 & shows H+, 12-bit");
+        sim_write_pa(ZF_PHOTO_MOVIE, 1u, 4u); /* switch lever to Movie */
+        for (unsigned p = 0; p < POLL_EVERY + 2u; ++p) sim_run_until_idle(&now_ms, FX_EVENT_TICK, 500u);
+        ok(sim_ds_bits == 1u && !in_hplus() && strncmp(sim_controls[UI_STATUS].text, "H+", 2) != 0 &&
+           drawable(sim_controls[UI_STATUS].text),
+           "P1-3 Movie: ZF_PHOTO_MOVIE==1 restores RawAdBits=1 & clears H+ status");
+        sim_write_pa(ZF_PHOTO_MOVIE, 2u, 4u); /* B&W photo mode (!= 1) */
+        for (unsigned p = 0; p < POLL_EVERY + 2u; ++p) sim_run_until_idle(&now_ms, FX_EVENT_TICK, 500u);
+        ok(sim_ds_bits == 0u && in_hplus(), "P1-3 Movie: B&W photo mode (ZF_PHOTO_MOVIE==2) keeps H+ 12-bit");
+    }
+
+    /* 7d. P1-3: FX_EVENT_STOP during ST_REST_POST while armed disarms & restores ALL 41 hooks */
+    {
+        sim_reset_module_globals();
+        sim_init_stock_fw();
+        strcpy(sim_saved_sel, "zf-burst h=1 s=0 m=1 c=1 k=0 b=0 p=0 t=5 r=2 d=9 o=2\n");
+        sim_have_sel = 1u;
+        now_ms = 14000u;
+        sim_run_until_idle(&now_ms, FX_EVENT_INIT, 4000u);
+        ok(cur_armed == 1u && post_overridden == 1u && sim_all_hooks_installed(),
+           "P1-3 ST_REST_POST setup: armed with post_overridden=1");
+        sim_next_ev = (FxUiEvent){ .serial = 10u, .control = UI_POST, .event = FX_INPUT_CHANGE, .value = 0u };
+        sim_has_ev = 1;
+        ok(sim_run_until_stage(&now_ms, FX_EVENT_TICK, ST_REST_POST, 1000u),
+           "P1-3 ST_REST_POST: reached in-flight ST_REST_POST while armed");
+        sim_run_to_stop_done(&now_ms, 2000u);
+        ok(stage == ST_DONE && cur_armed == 0u && sim_all_hooks_equal_orig() && sim_ds_post == 2u && sim_ds_bits == 1u,
+           "P1-3 ST_REST_POST: FX_EVENT_STOP disarms & restores all 41 hooks, post & RawAdBits");
+    }
+
+    /* 7e. P1-3: FX_EVENT_STOP during interactive disarm initializes stop_deadline_ms & preserves 200 ms quiet guard */
+    {
+        sim_reset_module_globals();
+        sim_init_stock_fw();
+        strcpy(sim_saved_sel, "zf-burst h=1 s=0 m=1 c=1 k=0 b=0 p=0 t=5 r=0 d=9 o=9\n");
+        sim_have_sel = 1u;
+        now_ms = 16000u;
+        sim_run_until_idle(&now_ms, FX_EVENT_INIT, 4000u);
+        sim_next_ev = (FxUiEvent){ .serial = 11u, .control = UI_CMOD, .event = FX_INPUT_CHANGE, .value = 0u };
+        sim_has_ev = 1;
+        sim_run_one_pass(&now_ms, FX_EVENT_TICK, 500u);
+        ok(cur_armed == 0u && quiet_passes == 1u, "P1-3 STOP-in-disarm setup: pass 1 recorded");
+        const uint64_t t_pass1 = last_quiet_ms;
+        now_ms = t_pass1 + 10u;
+        /* Enter ST_DIS_BUSY_RD interactively on next poll */
+        ok(sim_run_until_stage(&now_ms, FX_EVENT_TICK, ST_DIS_BUSY_RD, 400u),
+           "P1-3 STOP-in-disarm: entered ST_DIS_BUSY_RD interactively");
+        /* Deliver FX_EVENT_STOP while ST_DIS_BUSY_RD is pending */
+        FxServiceModule api;
+        memset(&api, 0, sizeof(api));
+        api.base.bytes = sizeof(api); api.service_abi = FX_SERVICE_ABI;
+        api.owner = 1u; api.generation = 1u; api.capabilities = FX_SDK_CAPS;
+        api.exchange = &sim_ex; api.event = FX_EVENT_STOP;
+        sim_service_req(&sim_ex.request, &sim_ex.reply);
+        api.time_ms = now_ms;
+        (void)fenestra_module_entry(&api.base);
+        ok(stopping == 1u && stop_deadline_ms == now_ms + STOP_BUDGET_MS,
+           "P1-3 STOP-in-disarm: stop_deadline_ms initialized to now_ms + STOP_BUDGET_MS");
+        /* Run for 50 ms (< 200 ms quiet gap) -> hooks MUST still be installed! */
+        for (unsigned step = 0; step < 30u; ++step) {
+            if (client.pending) sim_service_req(&sim_ex.request, &sim_ex.reply);
+            now_ms += 1u;
+            api.event = FX_EVENT_TICK; api.time_ms = now_ms;
+            (void)fenestra_module_entry(&api.base);
+        }
+        ok(now_ms - t_pass1 < QUIET_GAP_MS && !sim_all_hooks_equal_orig(),
+           "P1-3 STOP-in-disarm: 200 ms quiet guard NOT bypassed after FX_EVENT_STOP");
+        now_ms = t_pass1 + QUIET_GAP_MS + 10u;
+        sim_run_to_stop_done(&now_ms, 2000u);
+        ok(stage == ST_DONE && sim_all_hooks_equal_orig(),
+           "P1-3 STOP-in-disarm: restores all hooks after >=200 ms quiet gap");
+    }
+
+    /* 7f. P1-3: FX_BUSY + FX_EVENT_STOP immediately enters stop flow without re-submitting non-stop stage */
+    {
+        sim_reset_module_globals();
+        sim_init_stock_fw();
+        now_ms = 18000u;
+        sim_run_until_idle(&now_ms, FX_EVENT_INIT, 4000u);
+        sim_next_ev = (FxUiEvent){ .serial = 12u, .control = UI_CMOD, .event = FX_INPUT_CHANGE, .value = 1u };
+        sim_has_ev = 1;
+        ok(sim_run_until_stage(&now_ms, FX_EVENT_TICK, ST_ARM_WRITE, 2000u),
+           "P1-3 FX_BUSY+STOP: reached in-flight ST_ARM_WRITE");
+        sim_busy_once = 1u;
+        sim_service_req(&sim_ex.request, &sim_ex.reply);
+        FxServiceModule api;
+        memset(&api, 0, sizeof(api));
+        api.base.bytes = sizeof(api); api.service_abi = FX_SERVICE_ABI;
+        api.owner = 1u; api.generation = 1u; api.capabilities = FX_SDK_CAPS;
+        api.exchange = &sim_ex; api.event = FX_EVENT_STOP; api.time_ms = now_ms;
+        (void)fenestra_module_entry(&api.base);
+        ok(stopping == 1u && in_stop_flow(stage) && cur_armed == 0u,
+           "P1-3 FX_BUSY+STOP: entered stop flow immediately, did NOT re-submit ST_ARM_WRITE");
+        sim_run_to_stop_done(&now_ms, 2000u);
+        ok(stage == ST_DONE && cur_armed == 0u && sim_all_hooks_equal_orig(),
+           "P1-3 FX_BUSY+STOP: completed stop cleanly with all hooks restored");
+    }
+
+    /* 7g. P1-3: ST_DISARM_W failure never unpatches hooks while armed==1; retries & succeeds once IPC recovers */
+    {
+        sim_reset_module_globals();
+        sim_init_stock_fw();
+        strcpy(sim_saved_sel, "zf-burst h=1 s=0 m=1 c=1 k=0 b=0 p=0 t=5 r=0 d=9 o=9\n");
+        sim_have_sel = 1u;
+        now_ms = 20000u;
+        sim_run_until_idle(&now_ms, FX_EVENT_INIT, 4000u);
+        sim_fail_write_pa = SIM_STATE_VA + 4u; sim_fail_write_cnt = 1u;
+        sim_next_ev = (FxUiEvent){ .serial = 13u, .control = UI_CMOD, .event = FX_INPUT_CHANGE, .value = 0u };
+        sim_has_ev = 1;
+        sim_run_one_pass(&now_ms, FX_EVENT_TICK, 500u);
+        ok(cur_armed == 1u && hsfc_dirty == 1u && hooks_live_count() == ZFB_TEXT_HOOK_COUNT &&
+           ptrs_live_count() == ZFB_DATA_PTR_COUNT &&
+           (uint32_t)sim_read_pa(sim_va_to_pa(zfb_text_va[0]), 4u) == zfb_text_new[0],
+           "P1-3 ST_DISARM_W fail: leaves cur_armed==1 & hooks intact (no unpatch while armed!)");
+        /* Next poll succeeds in disarming and after 200 ms restores all hooks */
+        for (int pass = 0; pass < 8 && !sim_all_hooks_equal_orig(); ++pass) {
+            now_ms += 220u;
+            sim_run_until_idle(&now_ms, FX_EVENT_TICK, 2000u);
+        }
+        ok(cur_armed == 0u && sim_all_hooks_equal_orig(),
+           "P1-3 ST_DISARM_W fail: retries on next poll and restores cleanly");
+    }
+
+    /* 7h. P1-3: ST_ARM_WRITE failure keeps hsfc_dirty==1 and retries arming on next poll */
+    {
+        sim_reset_module_globals();
+        sim_init_stock_fw();
+        now_ms = 22000u;
+        sim_run_until_idle(&now_ms, FX_EVENT_INIT, 4000u);
+        sim_fail_write_pa = SIM_STATE_VA + 4u; sim_fail_write_cnt = 1u;
+        sim_next_ev = (FxUiEvent){ .serial = 14u, .control = UI_CMOD, .event = FX_INPUT_CHANGE, .value = 1u };
+        sim_has_ev = 1;
+        sim_run_one_pass(&now_ms, FX_EVENT_TICK, 1500u);
+        ok(cur_armed == 0u && hsfc_dirty == 1u,
+           "P1-3 ST_ARM_WRITE fail: keeps hsfc_dirty==1 while cur_armed==0");
+        for (unsigned p = 0; p < POLL_EVERY + 2u && !cur_armed; ++p)
+            sim_run_until_idle(&now_ms, FX_EVENT_TICK, 1500u);
+        ok(cur_armed == 1u && hsfc_dirty == 0u,
+           "P1-3 ST_ARM_WRITE fail: retries on next poll and arms cleanly");
+    }
+
+    /* 7i. P1-3: ST_INST_TH_W mid-install fail updates UI via shown_sig(hsfc_ok) AND to_stop() restores partial hooks */
+    {
+        sim_reset_module_globals();
+        sim_init_stock_fw();
+        now_ms = 24000u;
+        sim_run_until_idle(&now_ms, FX_EVENT_INIT, 4000u);
+        sim_fail_write_pa = sim_va_to_pa(zfb_text_va[5]); sim_fail_write_cnt = 1u;
+        sim_next_ev = (FxUiEvent){ .serial = 15u, .control = UI_CMOD, .event = FX_INPUT_CHANGE, .value = 1u };
+        sim_has_ev = 1;
+        sim_run_until_idle(&now_ms, FX_EVENT_TICK, 2000u);
+        ok(hsfc_ok == 0u && caves_ready == 1u && hooks_live_count() == 5u,
+           "P1-3 ST_INST_TH_W fail: hsfc_ok=0, caves_ready preserved, 5 partial hooks tracked");
+        ok(strcmp(sim_controls[UI_STATUS].text, "hook write") == 0 && drawable(sim_controls[UI_STATUS].text),
+           "P1-3 ST_INST_TH_W fail: shown_sig includes hsfc_ok -> UI refreshes to show hsfc_err");
+        sim_run_to_stop_done(&now_ms, 2000u);
+        ok(stage == ST_DONE && sim_all_hooks_equal_orig(),
+           "P1-3 ST_INST_TH_W fail: FX_EVENT_STOP still restores all partial hooks, ptrs & dwords");
+    }
+
+    /* 7j. P1-3: Stock d3 protection (ST_READ_ORIG_D3 fail, ST_D3_ALT STOP, ST_D3_SET fail) */
+    {
+        /* 7j-1: ST_READ_ORIG_D3 fail does NOT fabricate orig_d3=0 or mutate DS_PRE_BURST */
+        sim_reset_module_globals();
+        sim_init_stock_fw();
+        sim_ds_d3 = 2u;
+        now_ms = 26000u;
+        sim_run_until_idle(&now_ms, FX_EVENT_INIT, 4000u);
+        sim_fail_ds_get_id = DS_PRE_BURST; sim_fail_ds_get_cnt = 1u;
+        sim_next_ev = (FxUiEvent){ .serial = 16u, .control = UI_PRECAP, .event = FX_INPUT_CHANGE, .value = 2u };
+        sim_has_ev = 1;
+        sim_run_until_idle(&now_ms, FX_EVENT_TICK, 500u);
+        sim_next_ev = (FxUiEvent){ .serial = 17u, .control = UI_CMOD, .event = FX_INPUT_CHANGE, .value = 1u };
+        sim_has_ev = 1;
+        sim_run_until_idle(&now_ms, FX_EVENT_TICK, 2000u);
+        ok(orig_d3 == 9u && d3_overridden == 0u && sim_ds_d3 == 2u,
+           "P1-3 d3: ST_READ_ORIG_D3 fail does NOT fabricate orig_d3 or mutate DS_PRE_BURST");
+
+        /* 7j-2: FX_EVENT_STOP during ST_D3_ALT restores orig_d3 (not stuck at synthetic alt_d3_val) */
+        sim_reset_module_globals();
+        sim_init_stock_fw();
+        sim_ds_d3 = 1u;
+        now_ms = 28000u;
+        sim_run_until_idle(&now_ms, FX_EVENT_INIT, 4000u);
+        sim_next_ev = (FxUiEvent){ .serial = 18u, .control = UI_PRECAP, .event = FX_INPUT_CHANGE, .value = 2u };
+        sim_has_ev = 1;
+        sim_run_until_idle(&now_ms, FX_EVENT_TICK, 500u);
+        sim_next_ev = (FxUiEvent){ .serial = 19u, .control = UI_CMOD, .event = FX_INPUT_CHANGE, .value = 1u };
+        sim_has_ev = 1;
+        ok(sim_run_until_stage(&now_ms, FX_EVENT_TICK, ST_D3_ALT, 2000u),
+           "P1-3 d3: reached in-flight ST_D3_ALT");
+        ok(d3_overridden == 1u, "P1-3 d3: d3_overridden set BEFORE ST_D3_ALT completes");
+        sim_run_to_stop_done(&now_ms, 2000u);
+        ok(stage == ST_DONE && sim_ds_d3 == 1u && sim_all_hooks_equal_orig(),
+           "P1-3 d3: FX_EVENT_STOP during ST_D3_ALT restores stock orig_d3=1");
+
+        /* 7j-3: ST_D3_SET fail when returning to pm==0 keeps orig_d3 & d3_overridden intact */
+        sim_reset_module_globals();
+        sim_init_stock_fw();
+        sim_ds_d3 = 2u;
+        now_ms = 30000u;
+        sim_run_until_idle(&now_ms, FX_EVENT_INIT, 4000u);
+        sim_next_ev = (FxUiEvent){ .serial = 20u, .control = UI_PRECAP, .event = FX_INPUT_CHANGE, .value = 1u };
+        sim_has_ev = 1;
+        sim_run_until_idle(&now_ms, FX_EVENT_TICK, 500u);
+        sim_next_ev = (FxUiEvent){ .serial = 21u, .control = UI_CMOD, .event = FX_INPUT_CHANGE, .value = 1u };
+        sim_has_ev = 1;
+        sim_run_until_idle(&now_ms, FX_EVENT_TICK, 2000u);
+        ok(orig_d3 == 2u && d3_overridden == 1u && sim_ds_d3 == 0u, "P1-3 d3 setup: overridden to 0");
+        /* Now return pm=0, let ST_D3_ALT succeed, fail ST_D3_SET */
+        sim_next_ev = (FxUiEvent){ .serial = 22u, .control = UI_PRECAP, .event = FX_INPUT_CHANGE, .value = 0u };
+        sim_has_ev = 1;
+        ok(sim_run_until_stage(&now_ms, FX_EVENT_TICK, ST_D3_SET, 1000u),
+           "P1-3 d3: reached in-flight ST_D3_SET returning to pm=0");
+        sim_fail_ds_set_id = DS_PRE_BURST; sim_fail_ds_set_cnt = 1u;
+        sim_run_one_pass(&now_ms, FX_EVENT_TICK, 500u);
+        ok(orig_d3 == 2u && d3_overridden == 1u && d3_dirty == 1u,
+           "P1-3 d3: ST_D3_SET fail preserves orig_d3 & d3_overridden for retry");
+    }
+
+    /* 7k. P2: Off -> On (busy) -> Off requires 2 fresh quiet passes (no single-sample bypass) */
+    {
+        sim_reset_module_globals();
+        sim_init_stock_fw();
+        strcpy(sim_saved_sel, "zf-burst h=1 s=0 m=1 c=1 k=0 b=0 p=0 t=5 r=0 d=9 o=9\n");
+        sim_have_sel = 1u;
+        now_ms = 32000u;
+        sim_run_until_idle(&now_ms, FX_EVENT_INIT, 4000u);
+        /* Off -> pass 1 recorded */
+        sim_next_ev = (FxUiEvent){ .serial = 23u, .control = UI_CMOD, .event = FX_INPUT_CHANGE, .value = 0u };
+        sim_has_ev = 1;
+        sim_run_one_pass(&now_ms, FX_EVENT_TICK, 500u);
+        ok(cur_armed == 0u && quiet_passes == 1u, "P2 Off->On(busy)->Off: pass 1 recorded");
+        /* Flip On while busy -> cur_armed stays 0, quiet_passes MUST be reset to 0 */
+        sim_write_pa(ZF_BUSY_FRAMES, 2u, 4u);
+        sim_next_ev = (FxUiEvent){ .serial = 24u, .control = UI_CMOD, .event = FX_INPUT_CHANGE, .value = 1u };
+        sim_has_ev = 1;
+        sim_run_one_pass(&now_ms, FX_EVENT_TICK, 500u);
+        ok(cur_armed == 0u && quiet_passes == 0u, "P2 Off->On(busy)->Off: quiet_passes reset to 0 on On");
+        /* Advance >= 250 ms, clear busy, flip Off -> MUST record pass 1 first and NOT unpatch yet! */
+        now_ms += 250u;
+        sim_write_pa(ZF_BUSY_FRAMES, 0u, 4u);
+        sim_next_ev = (FxUiEvent){ .serial = 25u, .control = UI_CMOD, .event = FX_INPUT_CHANGE, .value = 0u };
+        sim_has_ev = 1;
+        sim_run_one_pass(&now_ms, FX_EVENT_TICK, 500u);
+        ok(quiet_passes == 1u && !sim_all_hooks_equal_orig(),
+           "P2 Off->On(busy)->Off: holds hooks after 1st quiet pass (requires 2nd pass >=200 ms later)");
+        for (int pass = 0; pass < 6 && !sim_all_hooks_equal_orig(); ++pass) {
+            now_ms += 220u;
+            sim_run_until_idle(&now_ms, FX_EVENT_TICK, 2000u);
+        }
+        ok(sim_all_hooks_equal_orig(), "P2 Off->On(busy)->Off: unpatches cleanly after 2nd quiet pass");
+    }
+
+    /* 7l. P2: ST_SAVE_WRITE error check, compact large last_err formatting, and !files_h + HSFC init fail -> to_poll() */
+    {
+        /* Compact large last_err formatting (<=27 chars, zero mid-word clip, zero CJK-banned glyphs) */
+        char s[64];
+        format_counter_status(s, sizeof(s), 123u, 45u, 0x04350080);
+        ok(strcmp(s, "Err 0x4350080: 123N 45F") == 0 && drawable(s),
+           "P2 format_counter_status: large positive 32-bit last_err compact hex <=27 & CJK-safe");
+        format_counter_status(s, sizeof(s), 99999u, 99999u, -2147483647 - 1);
+        ok(strcmp(s, "Err 0x80000000: 9999N 9999F") == 0 && drawable(s),
+           "P2 format_counter_status: INT32_MIN + max counts exact 27 chars & CJK-safe");
+        format_counter_status(s, sizeof(s), 1000u, 1000u, -9999);
+        ok(strcmp(s, "Err -9999: 1000N 1000F") == 0 && drawable(s),
+           "P2 format_counter_status: 4-digit decimal err + large counts compact <=27 & CJK-safe");
+
+        /* ST_SAVE_WRITE failure retries & clears have_main when all 3 tries fail */
+        sim_reset_module_globals();
+        sim_init_stock_fw();
+        now_ms = 34000u;
+        sim_run_until_idle(&now_ms, FX_EVENT_INIT, 4000u);
+        sim_fail_file_write_cnt = 1u;
+        sim_next_ev = (FxUiEvent){ .serial = 26u, .control = UI_HMODE, .event = FX_INPUT_CHANGE, .value = 0u };
+        sim_has_ev = 1;
+        sim_run_until_idle(&now_ms, FX_EVENT_TICK, 1000u);
+        ok(have_main == 1u && save_pending == 0u && strstr(sim_saved_sel, "h=0") != 0,
+           "P2 ST_SAVE_WRITE: 1st write fail retries and persists zfbs.sel");
+        sim_fail_file_write_cnt = 5u;
+        sim_next_ev = (FxUiEvent){ .serial = 27u, .control = UI_HMODE, .event = FX_INPUT_CHANGE, .value = 1u };
+        sim_has_ev = 1;
+        sim_run_until_idle(&now_ms, FX_EVENT_TICK, 1000u);
+        ok(have_main == 0u && save_pending == 0u,
+           "P2 ST_SAVE_WRITE: 3 consecutive write failures clear have_main instead of falsely succeeding");
+
+        /* Boot fallback when !files_h and HSFC init fails jumps straight to to_poll() */
+        sim_reset_module_globals();
+        sim_init_stock_fw();
+        sim_fail_open_files = 1u;
+        sim_fail_open_mem = 1u;
+        sim_write_pa(REL_B_VA, (uint64_t)2u << 32, 8u); /* H+ selected */
+        now_ms = 36000u;
+        sim_run_until_idle(&now_ms, FX_EVENT_INIT, 4000u);
+        ok(files_h == 0u && hsfc_ok == 0u && sim_ds_bits == 0u,
+           "P2 boot fallback: !files_h + HSFC init fail runs to_poll() immediately & syncs H+ 12-bit");
+    }
 
     printf("%s (%d checks, %d failures)\n", fails ? "FAIL" : "PASS", checks, fails);
     return fails != 0;

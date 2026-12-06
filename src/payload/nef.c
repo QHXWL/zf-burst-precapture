@@ -14,6 +14,7 @@
 #define T_RATIONAL 5u
 #define T_UNDEF 7u
 #define TAG 12u
+#define FHD_ENTRIES 8u
 #define SUB_ENTRIES 19u
 #define PV_ENTRIES 7u
 #define MAX_ENTRIES 400u
@@ -121,6 +122,12 @@ static const struct mt MT[9] = {
 #define MT_N 9u
 #define MT_VALS 656u
 
+/* JPEG-only MakerNote tags stripped from NEF output (ImageBoundary, HDRInfo2, ImageDataSize). */
+static int mn_skip(uint32_t tag)
+{
+    return tag == 0x0016u || tag == 0x0035u || tag == 0x00a2u;
+}
+
 /* Writes (w != 0) or counts the merged MakerNote directory. */
 static uint32_t mn_dir(const struct wr *w, uint32_t at, uint32_t vals, const struct rd *x, uint32_t base,
                        uint32_t first, uint32_t n, uint32_t pvd)
@@ -142,8 +149,8 @@ static uint32_t mn_dir(const struct wr *w, uint32_t at, uint32_t vals, const str
         }
         if (i == n)
             break;
-        if (k && MT[k - 1u].tag == tag)
-            continue; /* replaced */
+        if ((k && MT[k - 1u].tag == tag) || mn_skip(tag))
+            continue; /* replaced or JPEG-only */
         if (w)
             for (uint32_t b = 0; b < TAG; b++)
                 put8(w, out + b, r8(x, e + b));
@@ -184,24 +191,31 @@ static void crc16(const struct wr *w, uint32_t at, uint32_t bytes)
 
 struct frame {
     uint16_t crop[4], black[4];
-    uint32_t comp, raw_bytes, kelvin, wb; /* wb: offset of MN 0x0C's 32 bytes in the Exif block, 0 if none */
+    uint32_t comp, raw_bytes, kelvin;
+    uint32_t wb; /* offset of MN 0x0C's 32 bytes in the Exif block, 0 if none */
+    uint32_t cb; /* offset of MN 0x54's 20 bytes in the Exif block, 0 if none */
 };
 
 /* The fields patched per frame: offset in C7D5_TEMPLATE and length (checked by tests/test_nef.c). */
-#define F09 0x208u /* 36: WB, 4 rationals */
-#define F0A 0x22cu /* 14: "0100" + black[4] */
-#define F0B 0x23cu /* 14: "0100" + crop x, y, w, h */
-#define F0D 0x258u /*  8: "0100" + NEFCompression */
-#define F0F 0x260u /* 14: "0100" + strip bytes + 1 */
-#define F10 0x270u /*  8: "0100" + kelvin */
-static const uint16_t C7D5_PATCHED[6][2] = {
-    { F09, 36 }, { F0A, 14 }, { F0B, 14 }, { F0D, 8 }, { F0F, 14 }, { F10, 8 },
+#define F08 0x09cu /* 24: "0100" + MN 0x54[4:20] + 0000 + CRC */
+#define F09 0x0b4u /* 36: WB, 4 rationals + 0000 + CRC */
+#define F0A 0x0d8u /* 14: "0100" + black[4] + CRC */
+#define F0B 0x0e8u /* 14: "0100" + crop x, y, w, h + CRC */
+#define F0D 0x104u /*  8: "0100" + NEFCompression + CRC */
+#define F0F 0x10cu /* 14: "0100" + strip bytes + 1 + CRC */
+#define F10 0x11cu /*  8: "0100" + kelvin + CRC */
+#define C7D5_PATCHED_N 7u
+static const uint16_t C7D5_PATCHED[C7D5_PATCHED_N][2] = {
+    { F08, 24 }, { F09, 36 }, { F0A, 14 }, { F0B, 14 }, { F0D, 8 }, { F0F, 14 }, { F10, 8 },
 };
 
 /* the caller has checked at + C7D5_BYTES <= cap */
 static void c7d5_block(const struct wr *w, uint32_t at, const struct frame *f, const struct rd *x)
 {
     fill(w, at, C7D5_TEMPLATE, C7D5_BYTES);
+    if (f->cb)
+        for (uint32_t n = 0; n < 16u; n++)
+            put8(w, at + F08 + 4u + n, r8(x, f->cb + 4u + n));
     if (f->wb)
         for (uint32_t n = 0; n < 32u; n++)
             put8(w, at + F09 + n, r8(x, f->wb + n));
@@ -212,9 +226,8 @@ static void c7d5_block(const struct wr *w, uint32_t at, const struct frame *f, c
     put16(w, at + F0D + 4u, f->comp);
     put32(w, at + F0F + 4u, f->raw_bytes);
     put32(w, at + F0F + 8u, 1u);
-    if (f->kelvin)
-        put16(w, at + F10 + 4u, f->kelvin);
-    for (uint32_t i = 0; i < 6u; i++)
+    put16(w, at + F10 + 4u, f->kelvin);
+    for (uint32_t i = 0; i < C7D5_PATCHED_N; i++)
         crc16(w, at + C7D5_PATCHED[i][0], C7D5_PATCHED[i][1]);
 }
 
@@ -247,6 +260,17 @@ static const struct de RAW_IFD[SUB_ENTRIES] = {
     { 0xc7d6, T_BYTE, 1, 0, 1 },
 };
 
+static const struct de FHD_IFD[FHD_ENTRIES] = {
+    { 0x00fe, T_LONG, 1, 0, 1 },
+    { 0x0103, T_SHORT, 1, 0, 6 },
+    { 0x011a, T_RATIONAL, 1, V_RES, 0 },
+    { 0x011b, T_RATIONAL, 1, V_RES8, 0 },
+    { 0x0128, T_SHORT, 1, 0, 2 },
+    { 0x0201, T_LONG, 1, V_JPEG, 0 },
+    { 0x0202, T_LONG, 1, V_PVB, 0 },
+    { 0x0213, T_SHORT, 1, 0, 2 },
+};
+
 static const struct de PV_IFD[PV_ENTRIES] = {
     { 0x0103, T_SHORT, 1, 0, 6 },
     { 0x011a, T_RATIONAL, 1, V_RES, 0 },
@@ -276,7 +300,8 @@ int nef_build(uint8_t *out, uint32_t cap, const struct nef_source *s, struct nef
     if (!out || !s || !p || !s->raw_bytes || !s->width || !s->height || s->width > 0xffffu ||
         s->height > 0xffffu || cap > 0x7fffffffu)
         return -1;
-    p->head_bytes = p->preview_at = p->preview_bytes = p->pad_bytes = p->strip_at = p->file_bytes = p->thumb_bytes = 0;
+    p->head_bytes = p->preview_at = p->preview_bytes = p->fhd_at = p->fhd_bytes =
+        p->pad_bytes = p->strip_at = p->file_bytes = p->thumb_bytes = 0;
 
     /* image area -> crop on this strip */
     const struct area *a = 0;
@@ -316,6 +341,9 @@ int nef_build(uint8_t *out, uint32_t cap, const struct nef_source *s, struct nef
            base + r32(&x, t + 8u) + 32u <= x.n ? base + r32(&x, t + 8u) : 0u;
     t = find(&x, base, mfirst, 0x004fu);
     f.kelvin = t && r16(&x, t + 2u) == T_SHORT ? r16(&x, t + 8u) : 0u;
+    t = find(&x, base, mfirst, 0x0054u);
+    f.cb = t && r16(&x, t + 2u) == T_UNDEF && r32(&x, t + 4u) >= 20u && r32(&x, t + 8u) < x.n &&
+           base + r32(&x, t + 8u) + 20u <= x.n ? base + r32(&x, t + 8u) : 0u;
 
     /* IFD1 thumbnail, kept in the copied block */
     uint32_t ifd1 = r32(&x, ifd0 + 2u + n0 * TAG), te = ifd1 ? find(&x, 0, ifd1, 0x0201u) : 0u;
@@ -323,27 +351,40 @@ int nef_build(uint8_t *out, uint32_t cap, const struct nef_source *s, struct nef
     uint32_t thumb = te && tl && r32(&x, te + 8u) < x.n && r32(&x, tl + 8u) <= x.n - r32(&x, te + 8u)
                          ? r32(&x, tl + 8u) : 0u;
 
-    /* preview (zero-copy segment immediately following head_bytes) */
+    /* previews (zero-copy segments immediately following head_bytes: VGA, then optional FHD) */
     if (s->vga_bytes < 4u || s->vga_bytes > (4u << 20))
         return -3;
+    if (s->fhd_bytes != 0u && (s->fhd_bytes < 4u || s->fhd_bytes > (16u << 20)))
+        return -3;
     uint32_t pv_bytes = s->vga_bytes;
+    uint32_t fhd_bytes = s->fhd_bytes;
 
-    /* layout: Exif block | IFD0 | RAW IFD | C7D5 | MN dir + values | PreviewIFD | (seg1: vga) | (seg2: pad) | (seg3: strip) */
+    /* layout: Exif | IFD0 | [SubIFD[2] + FHD IFD] | RAW IFD | C7D5 | MN dir + values | PreviewIFD
+     *         | (seg1: vga) | [seg2: fhd] | [seg: pad] | (seg: strip) */
     uint32_t n0s = 0;
     for (uint32_t i = 0; i < n0; i++)
         n0s += r16(&x, ifd0 + 2u + i * TAG) != 0x014au;
     uint32_t nmn = mn_dir(0, 0, 0, &x, base, mfirst, mn, 0);
     uint32_t d = align4(x.n);
     uint32_t nifd0 = d;          d += 2u + (n0s + 1u) * TAG + 4u;
+    uint32_t sub_arr = 0, fhd_ifd = 0;
+    if (fhd_bytes > 0u) {
+        sub_arr = align4(d);     d = sub_arr + 8u;
+        fhd_ifd = align4(d);     d = fhd_ifd + dir_bytes(FHD_ENTRIES);
+    }
     uint32_t sub = align4(d);    d = sub + dir_bytes(SUB_ENTRIES);
     uint32_t c7d5 = align4(d);   d = c7d5 + C7D5_BYTES;
     uint32_t mnd = align4(d);    d = mnd + 2u + nmn * TAG + 4u;
     uint32_t vals = align4(d);   d = vals + MT_VALS;
     uint32_t pvd = align4(d);    d = pvd + dir_bytes(PV_ENTRIES);
     uint32_t head = align4(d);
-    if (head > cap || pv_bytes > 0xffffffffu - head - 511u)
+    if (head > cap || pv_bytes > 0xffffffffu - 511u - head)
         return -4;
-    uint32_t strip = (head + pv_bytes + 511u) & ~511u;
+    uint32_t after_pv = head + pv_bytes;
+    if (fhd_bytes > 0xffffffffu - 511u - after_pv)
+        return -4;
+    uint32_t data_end = after_pv + fhd_bytes;
+    uint32_t strip = (data_end + 511u) & ~511u;
     if (s->raw_bytes > 0xffffffffu - strip)
         return -4;
 
@@ -358,7 +399,10 @@ int nef_build(uint8_t *out, uint32_t cap, const struct nef_source *s, struct nef
     for (uint32_t i = 0; i <= n0; i++) {
         uint32_t from = ifd0 + 2u + i * TAG, tag = i < n0 ? r16(&x, from) : 0x10000u;
         if (!done && tag >= 0x014au) {
-            entry(&w, e, 0x014a, T_LONG, 1, sub);
+            if (fhd_bytes > 0u)
+                entry(&w, e, 0x014a, T_LONG, 2, sub_arr);
+            else
+                entry(&w, e, 0x014a, T_LONG, 1, sub);
             e += TAG;
             done = 1;
         }
@@ -373,6 +417,15 @@ int nef_build(uint8_t *out, uint32_t cap, const struct nef_source *s, struct nef
     put32(&w, e, ifd1);
 
     uint32_t v[V_N];
+    if (fhd_bytes > 0u) {
+        put32(&w, sub_arr, fhd_ifd);
+        put32(&w, sub_arr + 4u, sub);
+        v[V_RES] = fhd_ifd + dir_bytes(FHD_ENTRIES) - 16u;
+        v[V_RES8] = v[V_RES] + 8u;
+        v[V_JPEG] = after_pv;
+        v[V_PVB] = fhd_bytes;
+        dir(&w, fhd_ifd, FHD_IFD, FHD_ENTRIES, v);
+    }
     v[V_W] = s->width;
     v[V_H] = s->height;
     v[V_STRIP] = strip;
@@ -383,7 +436,8 @@ int nef_build(uint8_t *out, uint32_t cap, const struct nef_source *s, struct nef
     dir(&w, sub, RAW_IFD, SUB_ENTRIES, v);
     c7d5_block(&w, c7d5, &f, &x);
 
-    /* MakerNote: new directory, values, PreviewIFD */
+    /* MakerNote: update ExifIFD 0x927C byte count through VGA end, emit new directory, values, PreviewIFD */
+    put32(&w, me + 4u, after_pv - mo);
     mn_dir(&w, mnd, vals, &x, base, mfirst, mn, pvd);
     put32(&w, base + 4u, mnd - base);
     puts_(&w, vals, "RAW    ", 8);
@@ -414,7 +468,9 @@ int nef_build(uint8_t *out, uint32_t cap, const struct nef_source *s, struct nef
     p->head_bytes = head;
     p->preview_at = head;
     p->preview_bytes = pv_bytes;
-    p->pad_bytes = strip - (head + pv_bytes);
+    p->fhd_at = fhd_bytes > 0u ? after_pv : 0u;
+    p->fhd_bytes = fhd_bytes;
+    p->pad_bytes = strip - data_end;
     p->strip_at = strip;
     p->file_bytes = strip + s->raw_bytes;
     p->thumb_bytes = thumb;

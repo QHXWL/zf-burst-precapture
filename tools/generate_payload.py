@@ -44,8 +44,8 @@ DEFAULTS = {
     "STOCK_FRAC17": 0x41136E60,
 }
 
-# Ordered 0..16: install 0 -> 16 (readers/teardown/hold/writer before producers/submit);
-# restore 16 -> 0 (submit/producers before readers/teardown).
+# Ordered 0..17 (18 hooks): install 0 -> 17 (readers/teardown/hold/writer before producers/submit);
+# restore 17 -> 0 (submit/producers before readers/teardown).
 TEXT_HOOKS = [
     ("icon_index",   0x40338A1C, 0xD284CF09, "B",  "t_icon_index"),
     ("icon_value",   0x40338AEC, 0xD284CF08, "B",  "t_icon_value"),
@@ -100,16 +100,33 @@ CALLEE_PREFLIGHT = [
     (0x403F6118, 0x1432AF0F),  # prop_get
     (0x403F611C, 0x1432AFD0),  # prop_set
     (0x41011234, 0xA9BE53F5),  # alloc_slot
+    (0x40E4D2D8, 0xD100C3FF),  # TDEC_START
+    (0x41018444, 0x17FFE419),  # RING_FREE
+    (0x40E665AC, 0x17FFC20B),  # READY_MARGIN
     (0x406CA9C8, 0xF81E0FF4),  # WRITE_ENTRY
-    (0x4086EEF0, 0xF81C0FF8),  # DB_ADD
-    (0x40869878, 0xD100C3FF),  # DB_CANCEL
-    (0x408734CC, 0xF81B0FFC),  # DB_REMAIN
-    (0x4088445C, 0xA9BD5BF7),  # LOCK
-    (0x408844DC, 0xA9BF7BF3),  # UNLOCK
+    (0x403A755C, 0xA9BC63F9),  # RULE
+    (0x40523328, 0xF81F0FFE),  # D3_SLOT3
+    (0x405E7FF8, 0xF81F0FFE),  # RAWREC_SLOT3
+    (0x4039E8D4, 0xA9BF7BF3),  # PRED7
+    (0x4039E65C, 0xA9BF7BF3),  # SUB_39E65C
+    (0x404B7A8C, 0xD28D6F08),  # IMENU_TILE
     (0x41146EC4, 0xD28B5D08),  # PA_TO_VA
     (0x40D30DEC, 0xA9BE53F5),  # DCACHE_INV_EX
     (0x40D30E74, 0xA9BE53F5),  # DCACHE_CLEAN_EX
+    (0x4088445C, 0xA9BD5BF7),  # LOCK
+    (0x408844DC, 0xA9BF7BF3),  # UNLOCK
+    (0x4086EEF0, 0xF81C0FF8),  # DB_ADD
+    (0x40869878, 0xD100C3FF),  # DB_CANCEL
+    (0x408734CC, 0xF81B0FFC),  # DB_REMAIN
+    (0x40869504, 0xA9BF7BF3),  # DCF_GET
+    (0x408696A0, 0xA9BF7BF3),  # DCF_PUT
     (0x40F6125C, 0xD102C3FF),  # BUF_PUBLISH
+    (0x406A5774, 0xD2907781),  # GUI_PROP_GET
+    (0x406A56E4, 0x14156AEF),  # EVENT_SET
+    (0x406A735C, 0xF81D0FF6),  # CB_QCODE
+    (0x406A7438, 0xA9BD5BF7),  # CB_OCODE
+    (0x406A7514, 0xB9404428),  # CB_STAR
+    (0x406A7B0C, 0xA9BD5BF7),  # CB_MODE
 ]
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -145,9 +162,13 @@ SECTIONS {{
     }} > CAVE_B
 
     .bad_rw (NOLOAD) : {{
-        *(.data .data.* .bss .bss.* COMMON .got .got.* .plt .plt.* .rela.*)
+        *(.data .data.* .bss .bss.* COMMON .got .got.* .plt .plt.* .iplt .igot.plt .rela.*)
     }}
     ASSERT(SIZEOF(.bad_rw) == 0, "writable or dynamic sections forbidden in EL1 caves")
+
+    /DISCARD/ : {{
+        *(.comment .comment.* .note.* .eh_frame* .ARM.attributes)
+    }}
 }}
 """
 
@@ -176,8 +197,9 @@ def build_caves(gcc: str, prefix: str) -> tuple[bytes, bytes, dict[str, int]]:
         ld_roots = sorted({sym for *_, sym in TEXT_HOOKS} | {sym for *_, sym in DATA_PTRS})
         ld_undefs = [f"--undefined={sym}" for sym in ld_roots]
         subprocess.run(
-            [f"{prefix}ld", "-m", "aarch64elf", "--gc-sections", "-T", str(ld_path), *ld_defs,
-             *ld_undefs, "-e", "zfb_head", "entry.o", "hsfc.o", "nef.o", "-o", str(elf_path)],
+            [f"{prefix}ld", "-m", "aarch64elf", "--gc-sections", "--orphan-handling=error",
+             "-T", str(ld_path), *ld_defs, *ld_undefs, "-e", "zfb_head",
+             "entry.o", "hsfc.o", "nef.o", "-o", str(elf_path)],
             cwd=t, check=True,
         )
         subprocess.run([f"{prefix}objcopy", "-O", "binary", "-j", ".cave_a", str(elf_path), str(bin_a)], check=True)

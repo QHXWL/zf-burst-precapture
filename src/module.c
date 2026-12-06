@@ -141,13 +141,13 @@ enum {
     ST_REST_D3, ST_REST_POST,
     /* Poll & UI */
     ST_UI_QUERY, ST_UI_ITEM, ST_IDLE,
-    ST_REL_A, ST_REL_B, ST_INFO_RD, ST_STAT_NEF, ST_STAT_ERR, ST_GET_BITS, ST_SET_BITS, ST_TAB_R, ST_TAB_W, ST_TAB_C,
+    ST_REL_A, ST_REL_B, ST_PHOTO_MOVIE, ST_INFO_RD, ST_STAT_NEF, ST_STAT_ERR, ST_GET_BITS, ST_SET_BITS, ST_TAB_R, ST_TAB_W, ST_TAB_C,
     ST_SAVE_RM, ST_SAVE_OPEN, ST_SAVE_WRITE, ST_SAVE_CLOSE, ST_LEG_PATH, ST_LEG_RM,
     ST_STOP_CLOSE_FILE, ST_STOP_SET, ST_STOP_TW, ST_STOP_TC, ST_DONE
 };
 
 static FxSdkClient client;
-static uint32_t stage, stopping, pre_i, ui_caps, ui_i, idle, refresh_ui, save_pending, save_tries;
+static uint32_t stage, stopping, stop_timed_out, pre_i, ui_caps, ui_i, idle, refresh_ui, save_pending, save_tries, save_ok;
 static uint64_t get_h, set_h, mach_h, trans_h, files_h, file_h, page_pa;
 static uint64_t mem_h, path_buf, path_addr, rm_h;
 static uint64_t state_buf, state_addr, ca_h, cb_h, ca_pa, cb_pa, probe_pa;
@@ -165,7 +165,8 @@ static uint32_t pr;               /* r: Post-release 0=Camera d3, 1=Max, 2=1s, 3
 static uint32_t orig_d3 = 9u;     /* d: saved stock 0x02001945 (0..3, 9=unset) */
 static uint32_t orig_post = 9u;   /* o: saved stock 0x02001946 (0..3, 9=unset) */
 
-static uint32_t rel_a = 0xffffffffu, rel_b = 0xffffffffu, bits = 0xffffffffu, set_count;
+static uint32_t rel_a = 0xffffffffu, rel_b = 0xffffffffu, photo_movie, bits = 0xffffffffu, set_count;
+static uint32_t last_want_bits = 0xffffffffu, err_fatal, poll_read_err;
 static uint32_t info_rd[NINFO] = { 3u, 0u, 0u, 0u };
 static uint32_t stat_nef, stat_fail, shown_nef, shown_fail;
 static int32_t stat_err, shown_err;
@@ -217,9 +218,17 @@ static uint32_t put_i32(char *d, uint32_t p, uint32_t cap, int32_t v) {
     }
     return put_u32(d, p, cap, u);
 }
+static uint32_t put_hex32(char *d, uint32_t p, uint32_t cap, uint32_t v) {
+    static const char hex[] = "0123456789ABCDEF";
+    char t[8]; uint32_t n = 0u;
+    do { t[n++] = hex[v & 0xfu]; v >>= 4; } while (v && n < sizeof(t));
+    while (n && p + 1u < cap) d[p++] = t[--n];
+    if (p < cap) d[p] = '\0';
+    return p;
+}
 
-static int in_hplus(void) { return rel_a == 1u && rel_b == 2u; }
-static int in_hsfc(void)  { return rel_a == 1u && (rel_b == 3u || rel_b == 6u); }
+static int in_hplus(void) { return photo_movie != 1u && rel_a == 1u && rel_b == 2u; }
+static int in_hsfc(void)  { return photo_movie != 1u && rel_a == 1u && (rel_b == 3u || rel_b == 6u); }
 /* Mandatory coexistence rule: DS 0x0600040A = 0 ONLY in H+; NEVER set 0 in C15/C30! */
 static uint32_t want_bits(void) { return (on && !stopping && in_hplus()) ? 0u : 1u; }
 
@@ -469,13 +478,33 @@ static void post_step_text(char *s, uint32_t cap) {
 static void format_counter_status(char *s, uint32_t cap, uint32_t n_nef, uint32_t n_fail, int32_t last_err) {
     const uint32_t lim = cap < 28u ? cap : 28u;
     if (n_fail > 0u) {
-        uint32_t p = put_str(s, 0u, lim, "Err ");
-        p = put_i32(s, p, lim, last_err);
-        p = put_str(s, p, lim, ": ");
-        p = put_u32(s, p, lim, n_nef > 9999u ? 9999u : n_nef);
-        p = put_str(s, p, lim, " NEF, ");
-        p = put_u32(s, p, lim, n_fail > 9999u ? 9999u : n_fail);
-        put_str(s, p, lim, " fail");
+        const uint32_t nf = n_nef > 9999u ? 9999u : n_nef;
+        const uint32_t fl = n_fail > 9999u ? 9999u : n_fail;
+        if (last_err >= -999 && last_err <= 999 && nf <= 999u && fl <= 999u) {
+            uint32_t p = put_str(s, 0u, lim, "Err ");
+            p = put_i32(s, p, lim, last_err);
+            p = put_str(s, p, lim, ": ");
+            p = put_u32(s, p, lim, nf);
+            p = put_str(s, p, lim, " NEF, ");
+            p = put_u32(s, p, lim, fl);
+            put_str(s, p, lim, " fail");
+        } else if (last_err >= -9999 && last_err <= 9999) {
+            uint32_t p = put_str(s, 0u, lim, "Err ");
+            p = put_i32(s, p, lim, last_err);
+            p = put_str(s, p, lim, ": ");
+            p = put_u32(s, p, lim, nf);
+            p = put_str(s, p, lim, "N ");
+            p = put_u32(s, p, lim, fl);
+            put_str(s, p, lim, "F");
+        } else {
+            uint32_t p = put_str(s, 0u, lim, "Err 0x");
+            p = put_hex32(s, p, lim, (uint32_t)last_err);
+            p = put_str(s, p, lim, ": ");
+            p = put_u32(s, p, lim, nf);
+            p = put_str(s, p, lim, "N ");
+            p = put_u32(s, p, lim, fl);
+            put_str(s, p, lim, "F");
+        }
     } else {
         uint32_t p = put_str(s, 0u, lim, "Live: ");
         p = put_u32(s, p, lim, n_nef > 999999u ? 999999u : n_nef);
@@ -642,7 +671,9 @@ static void end_pass(void) {
                          (((uint32_t)cur[0] & 0x7fu) << 10) | ((info_rd[0] & 3u) << 17) |
                          ((info_rd[1] & 3u) << 19) | ((info_rd[2] & 0xfu) << 21) |
                          ((info_rd[3] & 1u) << 25) | ((cur_armed & 1u) << 26) |
-                         ((hm & 3u) << 27) | (err ? 1u << 29 : 0u) | (tab_ok ? 1u << 30 : 0u);
+                         ((hm & 1u) << 27) | ((hsfc_ok & 1u) << 28) |
+                         (err ? 1u << 29 : 0u) | (tab_ok ? 1u << 30 : 0u) |
+                         (photo_movie == 1u ? 1u << 31 : 0u);
     if (ui_i == 0u) {
         shown_sig = sig; shown_nef = stat_nef; shown_fail = stat_fail; shown_err = stat_err;
         stage = ST_UI_QUERY; return;
@@ -655,12 +686,13 @@ static void end_pass(void) {
 }
 
 static void after_armed_sync(void) {
-    if (d3_dirty && set_h && (pm != 0u || (d3_overridden && orig_d3 <= 3u))) {
+    if (d3_dirty && set_h && orig_d3 <= 3u && (pm != 0u || d3_overridden)) {
+        d3_overridden = 1u;
         stage = ST_D3_ALT;
         return;
     }
     d3_dirty = 0u;
-    if (pr != 0u && set_h) { stage = ST_POST_SET; return; }
+    if (pr != 0u && set_h && orig_post <= 3u) { post_overridden = 1u; stage = ST_POST_SET; return; }
     if (post_overridden && pr == 0u && set_h && orig_post <= 3u) { stage = ST_REST_POST; return; }
     hsfc_dirty = 0u;
     end_pass();
@@ -752,6 +784,8 @@ static void begin_hsfc_sync(void) {
         idx = 0u; busy_acc = 0u; stage = ST_DIS_BUSY_RD;
         return;
     }
+    quiet_passes = 0u;
+    last_quiet_ms = 0u;
     if (pm != 0u && orig_d3 > 3u && get_h) { stage = ST_READ_ORIG_D3; return; }
     if (pr != 0u && orig_post > 3u && get_h) { stage = ST_READ_ORIG_POST; return; }
     cfg_idx = 0u;
@@ -766,6 +800,7 @@ static void tab_next(void) {
 }
 static void tab_fail(const char *why) { tab_ok = 0u; tab_err = why; }
 static void hsfc_fail(const char *why) { hsfc_ok = 0u; caves_ready = 0u; hsfc_err = why; }
+static void hsfc_runtime_fail(const char *why) { hsfc_ok = 0u; hsfc_err = why; hsfc_dirty = 0u; }
 static void after_bits(void) {
     if (tab_ok) { row = 0u; stage = ST_TAB_R; }
     else if (hsfc_dirty) begin_hsfc_sync();
@@ -773,6 +808,7 @@ static void after_bits(void) {
 }
 static void to_poll(void) {
     idle = 0u;
+    poll_read_err = 0u;
     if (mach_h && get_h) { stage = ST_REL_A; return; }
     if (tab_ok) { row = 0u; stage = ST_TAB_R; return; }
     if (hsfc_dirty) { begin_hsfc_sync(); return; }
@@ -787,15 +823,24 @@ static void load_done(void) {
     d3_dirty = (hm != 0u && (pm != 0u || d3_overridden));
     to_poll();
 }
+static void hsfc_init_abort(const char *why) {
+    hsfc_fail(why);
+    if (files_h) stage = ST_MAIN_OPEN; else to_poll();
+}
 static void enter_caves_or_load(void) {
     if (!hsfc_ok) {
         if (files_h) stage = ST_MAIN_OPEN; else to_poll();
         return;
     }
+    const int hooks_live = (cur_armed || hooks_live_count() != 0u || ptrs_live_count() != 0u);
     /* Never overwrite Cave A/B while hooks are live on a module restart. */
-    if (reuse_state && (cur_armed || hooks_live_count() != 0u || ptrs_live_count() != 0u)) {
-        caves_ready = 1u;
-        if (files_h) stage = ST_MAIN_OPEN; else load_done();
+    if (hooks_live) {
+        if (reuse_state) {
+            caves_ready = 1u;
+            if (files_h) stage = ST_MAIN_OPEN; else load_done();
+        } else {
+            hsfc_init_abort("Live hooks: reboot");
+        }
         return;
     }
     stage = reuse_state ? ST_DECL_CA : ST_ALLOC_STATE;
@@ -805,7 +850,7 @@ static void after_probe(void) { if (sel_last1 && !have_main) stage = ST_SEL_OPEN
 static void to_stop(uint64_t now_ms) {
     if (!stop_deadline_ms) stop_deadline_ms = now_ms + STOP_BUDGET_MS;
     if (file_h && files_h) { stage = ST_STOP_CLOSE_FILE; return; }
-    if (hsfc_ok && caves_ready && (any_hsfc_patched() || d3_overridden || post_overridden)) {
+    if (caves_ready && (any_hsfc_patched() || d3_overridden || post_overridden)) {
         quiet_passes = 0u; last_quiet_ms = 0u;
         if (cur_armed) stage = ST_DISARM_W;
         else { idx = 0u; busy_acc = 0u; stage = ST_DIS_BUSY_RD; }
@@ -831,23 +876,23 @@ static void advance(const FxServiceReply *rp, uint64_t now_ms) {
     switch (stage) {
     case ST_OPEN_MACH:
         if (res == FX_OK && rp->value[0]) { mach_h = rp->value[0]; pre_i = 0u; stage = ST_PRE; }
-        else { err = "no core.machine"; stage = ST_OPEN_FILES; }
+        else { err = "no core.machine"; err_fatal = 1u; stage = ST_OPEN_FILES; }
         break;
     case ST_PRE:
         if (res != FX_OK || (uint32_t)rp->value[0] != k_pre_val[pre_i]) {
-            err = "Wrong firmware, inactive"; stage = ST_OPEN_FILES; break;
+            err = "Wrong firmware, inactive"; err_fatal = 1u; stage = ST_OPEN_FILES; break;
         }
         if (++pre_i < NPRE) break;
         pre_ok = 1u; stage = ST_DECL_GET;
         break;
     case ST_DECL_GET: stage = ST_OPEN_GET; break;
     case ST_OPEN_GET:
-        if (res == FX_OK && rp->value[0]) get_h = rp->value[0]; else err = "no DS get";
+        if (res == FX_OK && rp->value[0]) get_h = rp->value[0]; else { err = "no DS get"; err_fatal = 1u; }
         stage = ST_DECL_SET;
         break;
     case ST_DECL_SET: stage = ST_OPEN_SET; break;
     case ST_OPEN_SET:
-        if (res == FX_OK && rp->value[0]) set_h = rp->value[0]; else err = "no DS set";
+        if (res == FX_OK && rp->value[0]) set_h = rp->value[0]; else { err = "no DS set"; err_fatal = 1u; }
         stage = ST_OPEN_TRANS;
         break;
     case ST_OPEN_TRANS:
@@ -978,8 +1023,7 @@ static void advance(const FxServiceReply *rp, uint64_t now_ms) {
             if (files_h) stage = ST_ALLOC_PATH;
             else enter_caves_or_load();
         } else {
-            hsfc_fail("no core.memory");
-            stage = files_h ? ST_MAIN_OPEN : ST_UI_QUERY;
+            hsfc_init_abort("no core.memory");
         }
         break;
     case ST_ALLOC_PATH:
@@ -1004,75 +1048,74 @@ static void advance(const FxServiceReply *rp, uint64_t now_ms) {
             build_icon_stage();
             idx = 0u; stage = ST_COPY_PNG;
         } else {
-            hsfc_fail("state alloc failed");
-            stage = files_h ? ST_MAIN_OPEN : ST_UI_QUERY;
+            hsfc_init_abort("state alloc failed");
         }
         break;
     case ST_COPY_PNG:
-        if (res != FX_OK) { hsfc_fail("PNG stage failed"); stage = files_h ? ST_MAIN_OPEN : ST_UI_QUERY; break; }
+        if (res != FX_OK) { hsfc_init_abort("PNG stage failed"); break; }
         if (++idx < 6u) break;
         stage = ST_COPY_ICON;
         break;
     case ST_COPY_ICON:
-        if (res != FX_OK) { hsfc_fail("icon desc failed"); stage = files_h ? ST_MAIN_OPEN : ST_UI_QUERY; break; }
+        if (res != FX_OK) { hsfc_init_abort("icon desc failed"); break; }
         stage = ST_WRITE_MAGIC;
         break;
     case ST_WRITE_MAGIC:
-        if (res != FX_OK) { hsfc_fail("state magic failed"); stage = files_h ? ST_MAIN_OPEN : ST_UI_QUERY; break; }
+        if (res != FX_OK) { hsfc_init_abort("state magic failed"); break; }
         stage = ST_CLEAN_STATE;
         break;
     case ST_CLEAN_STATE:
-        if (res != FX_OK) { hsfc_fail("state clean failed"); stage = files_h ? ST_MAIN_OPEN : ST_UI_QUERY; break; }
+        if (res != FX_OK) { hsfc_init_abort("state clean failed"); break; }
         stage = ST_DECL_CA;
         break;
     case ST_DECL_CA:
         if (res == FX_OK || res == FX_STATE) stage = ST_OPEN_CA;
-        else { hsfc_fail("cave A decl"); stage = files_h ? ST_MAIN_OPEN : ST_UI_QUERY; }
+        else hsfc_init_abort("cave A decl");
         break;
     case ST_OPEN_CA:
         if (res == FX_OK && rp->value[0]) { ca_h = rp->value[0]; up_off = 0u; stage = ST_UP_CA; }
-        else { hsfc_fail("cave A open"); stage = files_h ? ST_MAIN_OPEN : ST_UI_QUERY; }
+        else hsfc_init_abort("cave A open");
         break;
     case ST_UP_CA: {
-        if (res != FX_OK) { hsfc_fail("cave A upload"); stage = files_h ? ST_MAIN_OPEN : ST_UI_QUERY; break; }
+        if (res != FX_OK) { hsfc_init_abort("cave A upload"); break; }
         const uint32_t step = ZFB_CAVE_A_BYTES - up_off > UPLOAD_CHUNK ? UPLOAD_CHUNK : ZFB_CAVE_A_BYTES - up_off;
         up_off += step;
         if (up_off >= ZFB_CAVE_A_BYTES) stage = ST_PATCH_CA_ST;
         break;
     }
     case ST_PATCH_CA_ST:
-        if (res != FX_OK) { hsfc_fail("cave A ptr"); stage = files_h ? ST_MAIN_OPEN : ST_UI_QUERY; break; }
+        if (res != FX_OK) { hsfc_init_abort("cave A ptr"); break; }
         stage = ST_CLEAN_CA;
         break;
     case ST_CLEAN_CA:
-        if (res != FX_OK) { hsfc_fail("cave A clean"); stage = files_h ? ST_MAIN_OPEN : ST_UI_QUERY; break; }
+        if (res != FX_OK) { hsfc_init_abort("cave A clean"); break; }
         stage = ST_SYNC_CA;
         break;
     case ST_SYNC_CA:
-        if (res != FX_OK) { hsfc_fail("cave A isync"); stage = files_h ? ST_MAIN_OPEN : ST_UI_QUERY; break; }
+        if (res != FX_OK) { hsfc_init_abort("cave A isync"); break; }
         stage = ST_DECL_CB;
         break;
     case ST_DECL_CB:
         if (res == FX_OK || res == FX_STATE) stage = ST_OPEN_CB;
-        else { hsfc_fail("cave B decl"); stage = files_h ? ST_MAIN_OPEN : ST_UI_QUERY; }
+        else hsfc_init_abort("cave B decl");
         break;
     case ST_OPEN_CB:
         if (res == FX_OK && rp->value[0]) { cb_h = rp->value[0]; up_off = 0u; stage = ST_UP_CB; }
-        else { hsfc_fail("cave B open"); stage = files_h ? ST_MAIN_OPEN : ST_UI_QUERY; }
+        else hsfc_init_abort("cave B open");
         break;
     case ST_UP_CB: {
-        if (res != FX_OK) { hsfc_fail("cave B upload"); stage = files_h ? ST_MAIN_OPEN : ST_UI_QUERY; break; }
+        if (res != FX_OK) { hsfc_init_abort("cave B upload"); break; }
         const uint32_t step = ZFB_CAVE_B_BYTES - up_off > UPLOAD_CHUNK ? UPLOAD_CHUNK : ZFB_CAVE_B_BYTES - up_off;
         up_off += step;
         if (up_off >= ZFB_CAVE_B_BYTES) stage = ST_CLEAN_CB;
         break;
     }
     case ST_CLEAN_CB:
-        if (res != FX_OK) { hsfc_fail("cave B clean"); stage = files_h ? ST_MAIN_OPEN : ST_UI_QUERY; break; }
+        if (res != FX_OK) { hsfc_init_abort("cave B clean"); break; }
         stage = ST_SYNC_CB;
         break;
     case ST_SYNC_CB:
-        if (res != FX_OK) { hsfc_fail("cave B isync"); stage = files_h ? ST_MAIN_OPEN : ST_UI_QUERY; break; }
+        if (res != FX_OK) { hsfc_init_abort("cave B isync"); break; }
         caves_ready = 1u;
         if (files_h) stage = ST_MAIN_OPEN; else load_done();
         break;
@@ -1108,17 +1151,15 @@ static void advance(const FxServiceReply *rp, uint64_t now_ms) {
     /* ---- HSFC install / update */
     case ST_READ_ORIG_D3:
         if (res == FX_OK && (uint32_t)rp->value[0] <= 3u) { orig_d3 = (uint32_t)rp->value[0]; save_pending = files_h != 0u; }
-        else orig_d3 = 0u;
         if (pr != 0u && orig_post > 3u && get_h) stage = ST_READ_ORIG_POST;
         else { cfg_idx = 0u; stage = ST_CFG_WRITE; }
         break;
     case ST_READ_ORIG_POST:
         if (res == FX_OK && (uint32_t)rp->value[0] <= 3u) { orig_post = (uint32_t)rp->value[0]; save_pending = files_h != 0u; }
-        else orig_post = 3u;
         cfg_idx = 0u; stage = ST_CFG_WRITE;
         break;
     case ST_CFG_WRITE:
-        if (res != FX_OK) { hsfc_fail("cfg write"); end_pass(); break; }
+        if (res != FX_OK) { hsfc_runtime_fail("cfg write"); end_pass(); break; }
         if (++cfg_idx < 6u) break;
         stage = ST_CFG_CLEAN;
         break;
@@ -1126,7 +1167,7 @@ static void advance(const FxServiceReply *rp, uint64_t now_ms) {
         idx = 0u; next_inst_dw();
         break;
     case ST_INST_DW_W:
-        if (res != FX_OK) { hsfc_fail("dword write"); end_pass(); break; }
+        if (res != FX_OK) { hsfc_runtime_fail("dword write"); end_pass(); break; }
         dword_cur[idx] = want_dword(idx);
         stage = ST_INST_DW_C;
         break;
@@ -1134,7 +1175,7 @@ static void advance(const FxServiceReply *rp, uint64_t now_ms) {
         ++idx; next_inst_dw();
         break;
     case ST_INST_DP_W:
-        if (res != FX_OK) { hsfc_fail("ptr write"); end_pass(); break; }
+        if (res != FX_OK) { hsfc_runtime_fail("ptr write"); end_pass(); break; }
         ptr_cur[idx] = zfb_ptr_new[idx];
         stage = ST_INST_DP_C;
         break;
@@ -1142,7 +1183,7 @@ static void advance(const FxServiceReply *rp, uint64_t now_ms) {
         ++idx; next_inst_dp();
         break;
     case ST_INST_TH_W:
-        if (res != FX_OK) { hsfc_fail("hook write"); end_pass(); break; }
+        if (res != FX_OK) { hsfc_runtime_fail("hook write"); end_pass(); break; }
         text_cur[idx] = zfb_text_new[idx];
         stage = ST_INST_TH_C;
         break;
@@ -1165,7 +1206,8 @@ static void advance(const FxServiceReply *rp, uint64_t now_ms) {
         stage = ST_ARM_WRITE;
         break;
     case ST_ARM_WRITE:
-        if (res == FX_OK) cur_armed = 1u;
+        if (res != FX_OK) { end_pass(); break; } /* keep hsfc_dirty=1u to retry arming */
+        cur_armed = 1u;
         stage = ST_ARM_CLEAN;
         break;
     case ST_ARM_CLEAN:
@@ -1176,10 +1218,11 @@ static void advance(const FxServiceReply *rp, uint64_t now_ms) {
         stage = ST_D3_SET;
         break;
     case ST_D3_SET:
+        if (res != FX_OK) { end_pass(); break; } /* keep d3_overridden/orig_d3 intact; retry next poll */
         d3_dirty = 0u;
         if (pm == 0u) { d3_overridden = 0u; orig_d3 = 9u; save_pending = files_h != 0u; }
         else d3_overridden = 1u;
-        if (pr != 0u && set_h) { stage = ST_POST_SET; break; }
+        if (pr != 0u && set_h && orig_post <= 3u) { post_overridden = 1u; stage = ST_POST_SET; break; }
         if (post_overridden && pr == 0u && set_h && orig_post <= 3u) { stage = ST_REST_POST; break; }
         hsfc_dirty = 0u;
         end_pass();
@@ -1192,8 +1235,20 @@ static void advance(const FxServiceReply *rp, uint64_t now_ms) {
 
     /* ---- Disarm & gated restore to stock */
     case ST_DISARM_W:
-        if (res == FX_OK) { cur_armed = 0u; stat_nef = 0u; stat_fail = 0u; stat_err = 0; }
-        stage = ST_DISARM_C;
+        if (res == FX_OK) {
+            cur_armed = 0u; stat_nef = 0u; stat_fail = 0u; stat_err = 0;
+            stage = ST_DISARM_C;
+        } else if (stopping) {
+            if (now_ms >= stop_deadline_ms) {
+                /* Cannot confirm armed == 0; leave hooks intact rather than unpatching live hooks. */
+                stop_timed_out = 1u;
+                finish_disarm_props();
+            } else {
+                stage = ST_DISARM_W;
+            }
+        } else {
+            end_pass(); /* keep hsfc_dirty=1u & cur_armed=1u; retry next poll */
+        }
         break;
     case ST_DISARM_C:
         idx = 0u; busy_acc = 0u; stage = ST_DIS_BUSY_RD;
@@ -1212,6 +1267,7 @@ static void advance(const FxServiceReply *rp, uint64_t now_ms) {
             last_quiet_ms = 0u;
             if (stopping && now_ms >= stop_deadline_ms) {
                 /* Never unpatch .text under a live burst; leave armed == 0 pass-through. */
+                stop_timed_out = 1u;
                 finish_disarm_props();
                 break;
             }
@@ -1268,27 +1324,42 @@ static void advance(const FxServiceReply *rp, uint64_t now_ms) {
         --idx; next_rest_th();
         break;
     case ST_REST_D3:
-        d3_overridden = 0u;
-        orig_d3 = 9u;
-        if (!stopping) save_pending = files_h != 0u;
+        if (res == FX_OK || stopping) {
+            d3_overridden = 0u;
+            orig_d3 = 9u;
+            if (!stopping) save_pending = files_h != 0u;
+        }
         if (post_overridden && set_h && orig_post <= 3u && (hm == 0u || stopping)) { stage = ST_REST_POST; break; }
         finish_disarm_props();
         break;
     case ST_REST_POST:
-        post_overridden = 0u;
-        orig_post = 9u;
-        if (!stopping) save_pending = files_h != 0u;
-        if (hm == 0u || stopping) finish_disarm_props();
-        else { hsfc_dirty = 0u; end_pass(); }
+        if (res == FX_OK || stopping) {
+            post_overridden = 0u;
+            orig_post = 9u;
+            if (!stopping) save_pending = files_h != 0u;
+        }
+        if (stopping && !stop_timed_out && (cur_armed || hooks_live_count() != 0u || ptrs_live_count() != 0u)) {
+            to_stop(now_ms);
+        } else if (hm == 0u || stopping) {
+            finish_disarm_props();
+        } else {
+            hsfc_dirty = 0u; end_pass();
+        }
         break;
 
     /* ---- Periodic poll & H+ logic */
     case ST_REL_A:
         if (res == FX_OK) { rel_a = (uint32_t)rp->value[0]; stage = ST_REL_B; }
-        else { err = "mode read failed"; stage = ST_GET_BITS; }
+        else { rel_a = 0xffffffffu; poll_read_err = 1u; err = "mode read failed"; stage = ST_GET_BITS; }
         break;
     case ST_REL_B:
-        if (res == FX_OK) rel_b = (uint32_t)(rp->value[0] >> 32); else err = "mode read failed";
+        if (res == FX_OK) rel_b = (uint32_t)(rp->value[0] >> 32);
+        else { rel_b = 0xffffffffu; poll_read_err = 1u; err = "mode read failed"; }
+        stage = ST_PHOTO_MOVIE;
+        break;
+    case ST_PHOTO_MOVIE:
+        if (res == FX_OK) photo_movie = (uint32_t)rp->value[0];
+        else { photo_movie = 1u; poll_read_err = 1u; err = "mode read failed"; }
         idx = 0u; stage = ST_INFO_RD;
         break;
     case ST_INFO_RD:
@@ -1307,10 +1378,21 @@ static void advance(const FxServiceReply *rp, uint64_t now_ms) {
         }
         stage = ST_GET_BITS;
         break;
-    case ST_GET_BITS:
+    case ST_GET_BITS: {
+        const uint32_t wb = want_bits();
+        if (wb != last_want_bits) { set_count = 0u; last_want_bits = wb; }
         if (res == FX_OK) bits = (uint32_t)rp->value[0];
-        if (res == FX_OK && set_h && bits != want_bits()) stage = ST_SET_BITS; else after_bits();
+        if (res == FX_OK && bits == wb) {
+            set_count = 0u;
+            if (!err_fatal && !poll_read_err) err = 0;
+            after_bits();
+        } else if (res == FX_OK && set_h && bits != wb) {
+            stage = ST_SET_BITS;
+        } else {
+            after_bits();
+        }
         break;
+    }
     case ST_SET_BITS:
         if (res != FX_OK) { err = "DS set failed"; after_bits(); break; }
         ++set_count;
@@ -1352,7 +1434,10 @@ static void advance(const FxServiceReply *rp, uint64_t now_ms) {
             if (ev.event == FX_INPUT_CHANGE) {
                 if (ev.control == UI_HMODE && ev.value <= 1u && ev.value != on) { on = ev.value; changed = 1; }
                 else if (ev.control == UI_HSPEED && ev.value < NSPEED && ev.value != sp && tab_ok) { sp = ev.value; changed = 1; }
-                else if (ev.control == UI_CMOD && ev.value <= 1u && ev.value != hm && hsfc_ok) { hm = ev.value; hsfc_dirty = 1u; d3_dirty = (hm != 0u); changed = 1; }
+                else if (ev.control == UI_CMOD && ev.value <= 1u && ev.value != hm && hsfc_ok) {
+                    hm = ev.value; hsfc_dirty = 1u; d3_dirty = (hm != 0u);
+                    quiet_passes = 0u; last_quiet_ms = 0u; changed = 1;
+                }
                 else if (ev.control == UI_C15 && ev.value <= 2u && ev.value != c15 && hsfc_ok) { c15 = ev.value; hsfc_dirty = 1u; d3_dirty = (hm != 0u); changed = 1; }
                 else if (ev.control == UI_C30 && ev.value <= 2u && ev.value != c30 && hsfc_ok) { c30 = ev.value; hsfc_dirty = 1u; d3_dirty = (hm != 0u); changed = 1; }
                 else if (ev.control == UI_RAWCOMP && ev.value <= 6u && ev.value != rc && hsfc_ok) { rc = ev.value; hsfc_dirty = 1u; changed = 1; }
@@ -1376,12 +1461,26 @@ static void advance(const FxServiceReply *rp, uint64_t now_ms) {
     /* ---- .sel saving & legacy cleanup */
     case ST_SAVE_RM: stage = ST_SAVE_OPEN; break;
     case ST_SAVE_OPEN:
-        if (res == FX_OK && rp->value[0]) { file_h = rp->value[0]; stage = ST_SAVE_WRITE; }
+        if (res == FX_OK && rp->value[0]) { file_h = rp->value[0]; save_ok = 0u; stage = ST_SAVE_WRITE; }
         else if (rm_h && ++save_tries < 3u) stage = ST_SAVE_RM;
-        else { save_pending = 0u; stage = ST_IDLE; }
+        else { have_main = 0u; save_pending = 0u; stage = ST_IDLE; }
         break;
-    case ST_SAVE_WRITE: stage = ST_SAVE_CLOSE; break;
-    case ST_SAVE_CLOSE: file_h = 0u; have_main = 1u; save_pending = 0u; stage = ST_IDLE; break;
+    case ST_SAVE_WRITE:
+        save_ok = (res == FX_OK);
+        stage = ST_SAVE_CLOSE;
+        break;
+    case ST_SAVE_CLOSE:
+        file_h = 0u;
+        if (save_ok) {
+            have_main = 1u;
+            save_pending = 0u;
+        } else {
+            have_main = 0u;
+            if (rm_h && ++save_tries < 3u) { stage = ST_SAVE_RM; break; }
+            save_pending = 0u;
+        }
+        stage = ST_IDLE;
+        break;
     case ST_LEG_PATH:
         if (res == FX_OK) stage = ST_LEG_RM; else { leg_n = 0u; stage = ST_IDLE; }
         break;
@@ -1545,6 +1644,7 @@ static void submit(const FxServiceModule *api) {
 
     case ST_REL_A:      (void)mach_read(api, REL_A_VA, 8u); break;
     case ST_REL_B:      (void)mach_read(api, REL_B_VA, 8u); break;
+    case ST_PHOTO_MOVIE:(void)mach_read(api, ZF_PHOTO_MOVIE, 4u); break;
     case ST_INFO_RD:    (void)mach_read(api, k_info_va[idx], 4u); break;
     case ST_STAT_NEF:   (void)mach_read(api, state_addr + (uint64_t)offsetof(struct zfb_state, n_nef), 4u); break;
     case ST_STAT_ERR:   (void)mach_read(api, state_addr + (uint64_t)offsetof(struct zfb_state, n_fail), 8u); break;
@@ -1584,6 +1684,7 @@ int fenestra_module_entry(const FxModuleServices *base) {
     const uint64_t now_ms = api->time_ms;
     if (api->event == FX_EVENT_STOP && !stopping) {
         stopping = 1u;
+        if (!stop_deadline_ms) stop_deadline_ms = now_ms + STOP_BUDGET_MS;
         if (!client.pending) { to_stop(now_ms); if (stage == ST_DONE) return 0; }
     }
     if (client.pending) {
@@ -1591,10 +1692,14 @@ int fenestra_module_entry(const FxModuleServices *base) {
         const FxResult taken = fx_sdk_take(&client, api, &reply);
         if (taken == FX_BUSY) return 0;
         if (taken != FX_OK) { stage = ST_DONE; return 0; }
-        if (reply.result == FX_BUSY) return 0;
+        if (reply.result == FX_BUSY) {
+            if (stopping && !in_stop_flow(stage)) to_stop(now_ms);
+            return 0;
+        }
         advance(&reply, now_ms);
         if (stopping && !in_stop_flow(stage)) to_stop(now_ms);
     }
+    if (stopping && !client.pending && !in_stop_flow(stage)) to_stop(now_ms);
     if (stage == ST_DONE || client.pending) return 0;
     submit(api);
     return 0;

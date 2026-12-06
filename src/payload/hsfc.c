@@ -103,8 +103,8 @@ static int raw_mod_on(const struct zfb_state *st) {
 }
 
 static int in_modded_hsfc(const struct zfb_state *st) {
-    return raw_mod_on(st) && r32(ZF_PHOTO_MOVIE) != 1u && r32(ZF_REL_CONT) == 1u &&
-           (r32(ZF_DS_SUBMODE) - 3u) <= 3u;
+    return raw_mod_on(st) && r32(ZF_DS_TONE) == 0u && r32(ZF_PHOTO_MOVIE) != 1u &&
+           r32(ZF_REL_CONT) == 1u && (r32(ZF_DS_SUBMODE) - 3u) <= 3u;
 }
 
 static uint32_t desired_rate_idx(const struct zfb_state *st) {
@@ -150,7 +150,7 @@ uint32_t hook_s(uint32_t w0, uint32_t w1) {
     const struct zfb_state *st = zfb_st();
     if (!raw_mod_on(st)) return stock;
     uint32_t rate_idx = desired_rate_idx(st);
-    if (st->kept > 0u) {
+    if (st->kept > 0u && r32(ZF_G_REQ) == 10u) {
         uint32_t latched = r32(ZF_G_REQ + 0xB8u);
         if (latched < 9u) rate_idx = latched;
     }
@@ -159,7 +159,7 @@ uint32_t hook_s(uint32_t w0, uint32_t w1) {
 
 uint64_t hook_buf_pub(uint32_t disp, uint32_t arg1) {
     const struct zfb_state *st = zfb_st();
-    if (raw_mod_on(st) && disp != 0u) {
+    if (in_modded_hsfc(st) && (r32(ZF_HSFC_MODE) - 3u) <= 3u && disp != 0u && arg1 == 0u) {
         uint32_t unrounded = r32(ZF_HSFC_BUF_UNROUNDED);
         w32(ZF_HSFC_BUF_DISP_RAW, unrounded);
         disp = unrounded;
@@ -266,7 +266,7 @@ uint32_t d3_slot3(uint64_t page) {
 
 uint32_t rawrec_slot3(uint64_t page) {
     const struct zfb_state *st = zfb_st();
-    if (!raw_mod_on(st) || r32(ZF_HSFC_LOCK_FLAG) == 0u)
+    if (!raw_mod_on(st) || r32(ZF_DS_TONE) != 0u || r32(ZF_HSFC_LOCK_FLAG) == 0u)
         return FN_RAWREC_SLOT3(page);
     if (st->rate_mode != 0u) {
         w32(ZF_RULE_POPUP, 8u);
@@ -288,7 +288,7 @@ uint32_t rawrec_slot3(uint64_t page) {
 uint32_t hook_g(uint32_t dsid) {
     uint32_t v = FN_PROP_GET(dsid);
     const struct zfb_state *st = zfb_st();
-    if (dsid == 0x1F26u && raw_mod_on(st) && (v - 3u) <= 3u)
+    if (dsid == 0x1F26u && raw_mod_on(st) && r32(ZF_DS_TONE) == 0u && (v - 3u) <= 3u)
         return 0u;
     return v;
 }
@@ -321,9 +321,7 @@ uint32_t imenu_kind(uint32_t kind) {
 static int hn_display(const struct zfb_state *st) {
     if (!in_modded_hsfc(st)) return 0;
     uint32_t q = r32(ZF_DS_QUALITY);
-    if (q != 0u && q != 1u && q != 3u) return 0;
-    if (q <= 1u && r32(ZF_DS_TONE) != 0u) return 0; /* HLG refuses RAW -> stock HEIF */
-    return 1;
+    return q == 0u || q == 1u || q == 3u;
 }
 
 static uint32_t ocode(uint32_t t, uint32_t g, uint32_t old) {
@@ -441,11 +439,12 @@ uint32_t icon_value(uint32_t id, uint64_t out_len, uint64_t out_va) {
 
 /* ---- HSFC submit, ring hold (with pre-Y_ALLOC grade/star), teardown & Sink 0 dual-card NEF/DCF writer */
 static int stock_hsfc_m(uint64_t m) {
-    return m != 0u &&
-           r32(m) == 3u &&
+    if (!m) return 0;
+    uint32_t a = r32(m + 0x26Cu);
+    return r32(m) == 3u &&
            r32(m + 0x294u) == 3u &&
-           r32(m + 0x2FCu) <= 1u &&
-           r32(m + 0x26Cu) <= 1u &&
+           r32(m + 0x2FCu) == 0u &&
+           (a == 0u || a == 1u || a == 4u || a == 8u) &&
            r32(m + 0x290u) == 1u &&
            r32(m + 0x2A0u) == 0u;
 }
@@ -536,6 +535,12 @@ static void release_frame(struct zfb_state *st, struct zfb_frame *f, int free_ri
     __atomic_store_n(&f->state, ZFB_FR_FREE, __ATOMIC_RELEASE);
 }
 
+static void release_held(struct zfb_state *st, struct zfb_frame *f) {
+    uint32_t exp = ZFB_FR_HELD;
+    if (__atomic_compare_exchange_n(&f->state, &exp, ZFB_FR_CLAIM, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        release_frame(st, f, 1);
+}
+
 void teardown_pre(uint64_t r) {
     struct zfb_state *st = zfb_st();
     if (!st || !r) return;
@@ -552,36 +557,53 @@ void teardown_pre(uint64_t r) {
 
 static uint32_t jpeg_width(const uint8_t *p, uint32_t n) {
     uint32_t i = 2u;
-    while (i + 9u < n && p[i] == 0xFFu) {
-        uint32_t mk = p[i + 1u], len = ((uint32_t)p[i + 2u] << 8) | p[i + 3u];
-        if (mk >= 0xC0u && mk <= 0xC2u)
-            return ((uint32_t)p[i + 7u] << 8) | p[i + 8u];
-        if (mk == 0xDAu || len < 2u) break;
-        i += 2u + len;
+    while (i < n) {
+        if (p[i] != 0xFFu) break;
+        while (i < n && p[i] == 0xFFu) ++i;
+        if (i >= n) break;
+        uint32_t mk = p[i++];
+        if (mk == 0x00u || mk == 0xD9u || mk == 0xDAu) break;
+        if (mk == 0x01u || (mk >= 0xD0u && mk <= 0xD8u)) continue;
+        if (i + 2u > n) break;
+        uint32_t len = ((uint32_t)p[i] << 8) | p[i + 1u];
+        if (len < 2u || len > n - i) break;
+        if (mk >= 0xC0u && mk <= 0xC2u) {
+            if (len < 7u) break;
+            return ((uint32_t)p[i + 5u] << 8) | p[i + 6u];
+        }
+        i += len;
     }
     return 0u;
 }
 
-static int find_vga_preview(uint64_t entry, uint64_t *vga_pa_out, uint32_t *vga_len_out) {
+static int find_previews(uint64_t entry, uint64_t *vga_pa_out, uint32_t *vga_len_out,
+                         uint64_t *fhd_pa_out, uint32_t *fhd_len_out) {
+    *vga_pa_out = 0u;
+    *vga_len_out = 0u;
+    *fhd_pa_out = 0u;
+    *fhd_len_out = 0u;
     for (uint32_t k = 0u; k < 2u; ++k) {
         uint64_t desc = r64(entry + 0x08u + k * 8u);
         if (!desc) continue;
-        uint64_t vga_pa = r64(desc + 0x08u);
-        uint32_t vga_len = r32(desc + 0x10u);
-        if (!vga_pa || vga_len < 16u || vga_len > (4u << 20)) continue;
-        const uint8_t *dv = (const uint8_t *)(uintptr_t)FN_PA_TO_VA(vga_pa);
+        uint64_t pa = r64(desc + 0x08u);
+        uint32_t len = r32(desc + 0x10u);
+        if (!pa || len < 16u || len > (16u << 20)) continue;
+        const uint8_t *dv = (const uint8_t *)(uintptr_t)FN_PA_TO_VA(pa);
         if (!dv) continue;
         /* HW standalone JPEG emits SOI(2) + DQT(134) + DHT(420) + SOF0(19) = 575 B, so probe 1024 B. */
-        uint32_t probe = vga_len < 1024u ? vga_len : 1024u;
+        uint32_t probe = len < 1024u ? len : 1024u;
         FN_DCACHE_INV_EX(dv, probe, 0u);
         if (dv[0] != 0xFFu || dv[1] != 0xD8u) continue;
-        if (jpeg_width(dv, probe) == 640u) {
-            *vga_pa_out = vga_pa;
-            *vga_len_out = vga_len;
-            return 0;
+        uint32_t w = jpeg_width(dv, probe);
+        if (w >= 320u && w <= 640u && len <= (4u << 20) && *vga_len_out == 0u) {
+            *vga_pa_out = pa;
+            *vga_len_out = len;
+        } else if (w >= 1000u && *fhd_len_out == 0u) {
+            *fhd_pa_out = pa;
+            *fhd_len_out = len;
         }
     }
-    return -1;
+    return *vga_len_out != 0u ? 0 : -1;
 }
 
 static void active_dims(uint32_t area, uint16_t *aw, uint16_t *ah) {
@@ -594,10 +616,12 @@ static void active_dims(uint32_t area, uint16_t *aw, uint16_t *ah) {
 struct zfb_nef_io {
     uint64_t raw_addr;
     uint64_t vga_pa;
+    uint64_t fhd_pa;
     uint32_t raw_bytes;
     uint32_t area;
     uint32_t head_bytes;
     uint32_t vga_len;
+    uint32_t fhd_len;
     uint32_t pad_bytes;
     uint32_t file_bytes;
     uint32_t thumb_bytes;
@@ -629,13 +653,14 @@ static int prepare_nef(struct zfb_state *st, const struct zfb_frame *f, uint64_t
     if (!hdr_va) return -13;
     FN_DCACHE_INV_EX(hdr_va, hdr_len, 0u);
 
-    uint64_t vga_pa = 0u;
-    uint32_t vga_len = 0u;
-    if (find_vga_preview(entry, &vga_pa, &vga_len) != 0) return -14;
+    uint64_t vga_pa = 0u, fhd_pa = 0u;
+    uint32_t vga_len = 0u, fhd_len = 0u;
+    if (find_previews(entry, &vga_pa, &vga_len, &fhd_pa, &fhd_len) != 0) return -14;
 
     struct nef_source src;
     src.exif = hdr_va;     src.exif_bytes = hdr_len;
     src.vga_bytes = vga_len;
+    src.fhd_bytes = fhd_len;
     src.raw_bytes = raw_bytes;
     src.width = w;         src.height = h;
     for (uint32_t k = 0u; k < 4u; ++k) src.black[k] = r16(m + 0x2B4u + 2u * k);
@@ -658,10 +683,12 @@ static int prepare_nef(struct zfb_state *st, const struct zfb_frame *f, uint64_t
 
     io->raw_addr = raw_addr;
     io->vga_pa = vga_pa;
+    io->fhd_pa = fhd_pa;
     io->raw_bytes = raw_bytes;
     io->area = area;
     io->head_bytes = plan.head_bytes;
     io->vga_len = vga_len;
+    io->fhd_len = fhd_len;
     io->pad_bytes = plan.pad_bytes;
     io->file_bytes = plan.file_bytes;
     io->thumb_bytes = plan.thumb_bytes;
@@ -720,8 +747,9 @@ static uint32_t write_nef_seg(struct zfb_state *st, uint32_t nid, uint64_t m,
 
     /* Explicit-segment table (fmt = 3):
      *   seg[0] = NEF header in st->nef_out (head_bytes, D-cache cleaned)
-     *   seg[1] = standalone 640x424 VGA preview in Pool 0x3D (zero-copy PA)
-     *   seg[2] = zero pad to 512B boundary (omitted when pad_bytes == 0)
+     *   seg[1] = standalone VGA preview in Pool 0x3D (zero-copy PA)
+     *   seg[2] = optional standalone FHD preview in Pool 0x3D (zero-copy PA, omitted when fhd_len == 0)
+     *   seg[pad] = zero pad to 512B boundary (omitted when pad_bytes == 0)
      *   seg[last] = TicoRAW strip in Pool 0x3E (zero-copy PA) */
     uint32_t nseg = 0u;
     w64(jp_va + 0x68u + 16ull * nseg, (uint64_t)(uintptr_t)st->nef_out);
@@ -731,6 +759,12 @@ static uint32_t write_nef_seg(struct zfb_state *st, uint32_t nid, uint64_t m,
     w64(jp_va + 0x68u + 16ull * nseg, io->vga_pa);
     w32(jp_va + 0x70u + 16ull * nseg, io->vga_len);
     ++nseg;
+
+    if (io->fhd_len > 0u) {
+        w64(jp_va + 0x68u + 16ull * nseg, io->fhd_pa);
+        w32(jp_va + 0x70u + 16ull * nseg, io->fhd_len);
+        ++nseg;
+    }
 
     if (io->pad_bytes > 0u) {
         uint8_t *zero_pad = st->nef_out + (ZFB_NEF_CAP - 512u);
@@ -763,7 +797,8 @@ uint32_t hook_write(uint32_t sink, uint32_t fmt, uint64_t j) {
     struct zfb_frame *f = 0;
     if (m) {
         for (uint32_t i = 0u; i < ZFB_FRAMES; ++i) {
-            if (st->frames[i].state == ZFB_FR_HELD && st->frames[i].m == m) {
+            if (__atomic_load_n(&st->frames[i].state, __ATOMIC_ACQUIRE) == ZFB_FR_HELD &&
+                st->frames[i].m == m) {
                 f = &st->frames[i];
                 break;
             }
@@ -778,7 +813,7 @@ uint32_t hook_write(uint32_t sink, uint32_t fmt, uint64_t j) {
 
     if (fmt != 0u || (jid & 0xFu) != 0u || slot > 1u || r32(m + 0x2FCu) != 0u) {
         uint32_t res = FN_WRITE_ENTRY(sink, fmt, j);
-        if (rem <= 1u) release_frame(st, f, 1);
+        if (rem <= 1u) release_held(st, f);
         return res;
     }
 
@@ -817,16 +852,25 @@ uint32_t hook_write(uint32_t sink, uint32_t fmt, uint64_t j) {
             } else if (act == ZFB_ACT_BOTH) {
                 /* RAW+JPEG: write JPEG first (sees NEF sibling -> combined playback & paired Delete), then NEF */
                 out_st = FN_WRITE_ENTRY(0u, fmt, j);
-                uint32_t nst = write_nef_seg(st, nid, m, &io, 0);
-                if (nst == 0u) {
-                    st->n_nef++;
+                if (out_st != 0u) {
+                    FN_DB_CANCEL(nid);
                     db_remain_locked();
-                } else {
-                    /* 0x406CBB9C -> 0x406CC014 already cancels nid on write failure. */
-                    db_remain_locked();
-                    f->result = (int32_t)nst;
-                    st->last_err = (int32_t)nst;
+                    f->result = (int32_t)out_st;
+                    st->last_err = (int32_t)out_st;
                     st->n_fail++;
+                } else {
+                    uint32_t nst = write_nef_seg(st, nid, m, &io, 0);
+                    if (nst == 0u) {
+                        st->n_nef++;
+                        db_remain_locked();
+                    } else {
+                        /* 0x406CBB9C -> 0x406CC014 already cancels nid on write failure. */
+                        db_remain_locked();
+                        f->result = (int32_t)nst;
+                        st->last_err = (int32_t)nst;
+                        st->n_fail++;
+                        out_st = nst;
+                    }
                 }
             } else {
                 /* ZFB_ACT_NEF_ONLY: write NEF first, then cancel this card's JPEG reservation */
@@ -848,6 +892,6 @@ uint32_t hook_write(uint32_t sink, uint32_t fmt, uint64_t j) {
     }
 
     if (rem <= 1u)
-        release_frame(st, f, 1);
+        release_held(st, f);
     return out_st;
 }
