@@ -115,9 +115,9 @@ static const uint8_t *png_blob(uint32_t i) {
 
 enum {
     ST_OPEN_MACH = 0, ST_PRE, ST_DECL_GET, ST_OPEN_GET, ST_DECL_SET, ST_OPEN_SET,
-    ST_OPEN_TRANS, ST_XL, ST_XLW, ST_TAB_CHECK,
+    ST_INIT_14BIT, ST_OPEN_TRANS, ST_XL, ST_XLW, ST_TAB_CHECK,
     ST_NV_INSN, ST_NV_DSID, ST_NV_XL, ST_NV_XLW, ST_NV_SZ_RD,
-    ST_NV_HEAL_GET, ST_NV_HEAL_SET, ST_NV_MASK_W, ST_NV_MASK_C,
+    ST_NV_MASK_W, ST_NV_MASK_C,
     /* HSFC preflight */
     ST_CA_XL, ST_CA_XLW, ST_CB_XL, ST_CB_XLW,
     ST_TH_XL, ST_TH_XLW, ST_TH_RD,
@@ -906,7 +906,11 @@ static void advance(const FxServiceReply *rp, uint64_t now_ms) {
         break;
     case ST_DECL_SET: stage = ST_OPEN_SET; break;
     case ST_OPEN_SET:
-        if (res == FX_OK && rp->value[0]) set_h = rp->value[0]; else { err = "no DS set"; err_fatal = 1u; }
+        if (res == FX_OK && rp->value[0]) { set_h = rp->value[0]; stage = ST_INIT_14BIT; }
+        else { err = "no DS set"; err_fatal = 1u; stage = ST_OPEN_TRANS; }
+        break;
+    case ST_INIT_14BIT:
+        if (res == FX_OK) bits = 1u;
         stage = ST_OPEN_TRANS;
         break;
     case ST_OPEN_TRANS:
@@ -952,20 +956,9 @@ static void advance(const FxServiceReply *rp, uint64_t now_ms) {
         nvram_cur = sz;
         nvram_ok = 1u;
         if (sz == 0u) { nvram_masked = 1u; idx = 0u; stage = ST_CA_XL; break; }
-        if (get_h && set_h) { stage = ST_NV_HEAL_GET; break; }
-        nvram_ok = 0u; idx = 0u; stage = ST_CA_XL;
-        break;
-    }
-    case ST_NV_HEAL_GET:
-        if (res != FX_OK) { nvram_ok = 0u; idx = 0u; stage = ST_CA_XL; break; }
-        bits = (uint32_t)rp->value[0];
-        stage = (bits == 0u) ? ST_NV_HEAL_SET : ST_NV_MASK_W;
-        break;
-    case ST_NV_HEAL_SET:
-        if (res != FX_OK) { nvram_ok = 0u; idx = 0u; stage = ST_CA_XL; break; }
-        bits = 1u;
         stage = ST_NV_MASK_W;
         break;
+    }
     case ST_NV_MASK_W:
         if (res != FX_OK) { nvram_ok = 0u; idx = 0u; stage = ST_CA_XL; break; }
         stage = ST_NV_MASK_C;
@@ -1583,6 +1576,7 @@ static void submit(const FxServiceModule *api) {
     case ST_OPEN_GET:   (void)fx_sdk_open(&client, api, "zf.burst.dsget", 1u); break;
     case ST_DECL_SET:   (void)declare_fn(api, "zf.burst.dsset", PROP_SET_ADDR); break;
     case ST_OPEN_SET:   (void)fx_sdk_open(&client, api, "zf.burst.dsset", 1u); break;
+    case ST_INIT_14BIT: (void)call2(api, set_h, DS_RAW_AD_BITS, 1u); break;
     case ST_OPEN_TRANS: (void)fx_sdk_open(&client, api, "core.translation", 1u); break;
     case ST_XL:         (void)translate(api, TABLE_VA, FX_TRANSLATE_EL1_READ); break;
     case ST_XLW:        (void)translate(api, page_pa, FX_TRANSLATE_EL1_WRITE); break;
@@ -1593,8 +1587,6 @@ static void submit(const FxServiceModule *api) {
     case ST_NV_XL:      (void)translate(api, NVRAM_SZ_VA, FX_TRANSLATE_EL1_READ); break;
     case ST_NV_XLW:     (void)translate(api, nvram_pa, FX_TRANSLATE_EL1_WRITE); break;
     case ST_NV_SZ_RD:   (void)mach_read(api, NVRAM_SZ_VA, 4u); break;
-    case ST_NV_HEAL_GET:(void)call2(api, get_h, DS_RAW_AD_BITS, 0u); break;
-    case ST_NV_HEAL_SET:(void)call2(api, set_h, DS_RAW_AD_BITS, 1u); break;
     case ST_NV_MASK_W:  (void)mach(api, FX_MACHINE_WRITE, nvram_pa, 0u, 4u); break;
     case ST_NV_MASK_C:  (void)mach(api, FX_MACHINE_CLEAN, nvram_pa, 0u, 4u); break;
     case ST_TAB_W:      (void)mach(api, FX_MACHINE_WRITE, row_pa(row), want_word(row), 8u); break;

@@ -1201,30 +1201,36 @@ int main(void) {
         ok(nvram_masked == 0u && nvram_cur == 2u,
            "NVRAM(d): module state tracks nvram_masked=0, nvram_cur=2 after STOP");
 
-        /* (b) Self-heal: if DS 0x0600040A starts as 0 with sz == 2, prop_set(1) runs BEFORE sz = 0 */
+        /* (b) First-load unconditional 14-bit reset runs BEFORE masking (0x0A02954218=0) and BEFORE H+ 12-bit */
         sim_reset_module_globals();
         sim_init_stock_fw();
         sim_ds_bits = 0u;
         sim_nvram_ds_bits = 0u;
-        sim_write_pa(REL_B_VA, (uint64_t)2u << 32, 8u); /* H+ selected */
+        sim_write_pa(REL_B_VA, (uint64_t)2u << 32, 8u); /* already in H+ at boot */
         now_ms = 40000u;
-        sim_run_until_idle(&now_ms, FX_EVENT_INIT, 4000u);
+        ok(sim_run_until_stage(&now_ms, FX_EVENT_INIT, ST_OPEN_TRANS, 1000u),
+           "NVRAM(b): reached ST_OPEN_TRANS right after ST_INIT_14BIT");
+        ok(sim_ds_bits == 1u && sim_nvram_ds_bits == 1u && sim_read_pa(sim_va_to_pa(NVRAM_SZ_VA), 4u) == 2u,
+           "NVRAM(b): ST_INIT_14BIT reset DS 0x0600040A=1 in RAM+NVRAM BEFORE sz=0 masking or H+ 12-bit");
+        sim_run_until_idle(&now_ms, FX_EVENT_TICK, 4000u);
         ok(sim_nvram_ds_bits == 1u && sim_read_pa(sim_va_to_pa(NVRAM_SZ_VA), 4u) == 0u,
-           "NVRAM(b): self-heal flushed DS 0x0600040A=1 to NVRAM BEFORE masking sz=0");
+           "NVRAM(b): after ST_INIT_14BIT, NVRAM stays 14-bit (1) while sz is masked to 0");
         ok(sim_ds_bits == 0u,
-           "NVRAM(b): after self-heal + mask, H+ still enters 12-bit in RAM without touching NVRAM");
+           "NVRAM(b): after ST_INIT_14BIT + mask, H+ enters 12-bit in RAM without touching NVRAM");
 
-        /* (c1) Foreign NVRAM_DSID_VA refuses to mask AND refuses to set 0x0600040A = 0 */
+        /* (c1) Foreign NVRAM_DSID_VA still resets 0->1 on first load, refuses to mask, refuses 0x0600040A=0 */
         sim_reset_module_globals();
         sim_init_stock_fw();
+        sim_ds_bits = 0u;
+        sim_nvram_ds_bits = 0u;
         sim_write_pa(sim_va_to_pa(NVRAM_DSID_VA), UINT64_C(0x0000009206000499), 8u);
         sim_write_pa(REL_B_VA, (uint64_t)2u << 32, 8u); /* H+ selected */
         now_ms = 42000u;
         sim_run_until_idle(&now_ms, FX_EVENT_INIT, 4000u);
         ok(nvram_ok == 0u && nvram_masked == 0u && sim_read_pa(sim_va_to_pa(NVRAM_SZ_VA), 4u) == 2u,
            "NVRAM(c1): foreign NVRAM_DSID_VA refuses to mask 0x0A02954218");
-        ok(sim_ds_bits == 1u && want_bits() == 1u,
-           "NVRAM(c1): foreign NVRAM_DSID_VA refuses to set DS 0x0600040A = 0 in H+");
+        ok(sim_ds_bits == 1u && sim_nvram_ds_bits == 1u && want_bits() == 1u,
+           "NVRAM(c1): foreign NVRAM_DSID_VA still resets DS 0x0600040A=1 on first load & refuses 0 in H+");
 
         /* (c2) Foreign 0x40FDDDF0 refuses to mask AND refuses to set 0x0600040A = 0 */
         sim_reset_module_globals();
