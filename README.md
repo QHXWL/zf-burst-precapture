@@ -79,7 +79,7 @@ The camera tops out around 16.4 fps (1/500 s) / 16.8 fps (1/2000 s) in H+, so in
 
 ## How it works
 
-- **H+ ([docs/h-plus-raw.md](docs/h-plus-raw.md)):** watches the release mode, flips `RawAdBits` (`0x0600040A`) to 12-bit only in H+ (and back to 14-bit everywhere else — never 0 in C15/C30), and patches the 12-bit CH-extended interval words in RAM (`0x0A02B71FD0`) to 66 ms (15 fps) or 62 ms (16 fps).
+- **H+ ([docs/h-plus-raw.md](docs/h-plus-raw.md)):** on first load, resets `RawAdBits` (`0x0600040A`) unconditionally to 14-bit (RAM + NVRAM) and then suppresses NVRAM writes for `0x0600040A` by zeroing its NVRAM serializer size word (`0x0A02954218`, `2 → 0`) after verifying `0x40FDDDF0` and entry `0x0A02954210`. While running, it flips RAM `0x0600040A` to 12-bit strictly in H+ (and back to 14-bit everywhere else — never 0 in C15/C30), and patches the 12-bit CH-extended interval words in RAM (`0x0A02B71FD0`) to 66 ms (15 fps) or 62 ms (16 fps). On clean stop (`FX_EVENT_STOP`), it restores RAM `0x0600040A = 1`, `0x0A02954218 = 2`, and the stock interval table.
 - **C15 / C30 ([docs/hsfc-precapture.md](docs/hsfc-precapture.md)):** stock C15/C30 already encodes every frame into DRAM Pool `0x3E` as TicoRAW before JPEG generation. When *C15 + C30 mod* is enabled, `zf-burst` stages its EL1 payload into two 12 KiB DRAM caves (`0x4126D000` and `0x41274000`, state block in `core.memory`), applies JPEG grade/★ before `Y_ALLOC`, holds the TicoRAW slot until write time, assembles a zero-copy native-compatible `.NEF` with standalone VGA `PreviewIFD` and FHD `SubIFD[0]` preview via the camera's own DCF API on one or two cards, and applies the selected fps, pre-/post-capture counts, `C20` / `C25` icons, and unrounded `rXX` publish. Selecting **`Off (stock)`** disarms immediately, waits for two quiet polls (≥ 200 ms apart) on the 9-point HSFC busy guard, and restores every `.text` word, `.data` pointer, `.data` word, and `d3` setting back to stock.
 
 ## Requirements
@@ -89,7 +89,7 @@ The camera tops out around 16.4 fps (1/500 s) / 16.8 fps (1/2000 s) in H+, so in
   `v0.1.0-2-g67ca45f` (commit [`67ca45f`](https://github.com/WonderLantern/Fenestra/commit/67ca45f4a6d49a095ddf7ddb1dccd5954a56c780)), target `zf-c301`.
 - An exFAT memory card with the `FENESTRA` folder Fenestra uses.
 
-Before modifying anything, the module verifies every firmware preflight word (8 core words, the H+ interval table, and — for HSFC — Cave A/B translations and all 19 `.text` hook words, 17 `.data` pointers, and 6 `.data` words). Any mismatch leaves the affected subsystem inactive and untouched.
+Before modifying anything, the module verifies every firmware preflight word (8 core words, the H+ interval table, the `0x0600040A` NVRAM-serializer guard at `0x40FDDDF0` / `0x0A02954210..18`, and — for HSFC — Cave A/B translations and all 19 `.text` hook words, 17 `.data` pointers, and 6 `.data` words). Any mismatch leaves the affected subsystem inactive and untouched (and if the NVRAM guard preflight fails, H+ stays 14-bit so 12-bit can never leak into NVRAM).
 
 **Coexistence:** Caves A (`0x4126D000`) and B (`0x41274000`) use unused, zero-filled DRAM code pages and are disjoint from [zf-topscreen](https://github.com/QHXWL/zf-topscreen) (`0x4127E000`). `zf-topscreen` v0.4.0+ shows `zf-burst`'s H+ rate (`14`, `15`, `16`) in *Burst speed* mode, and `zf-topscreen` v0.5.1+ flashes `99` on the top LCD while the HSFC buffer exceeds 99 frames.
 
@@ -132,7 +132,7 @@ zf-burst h=1 s=0 m=0 c=0 k=0 b=0 p=0 t=5 r=0 d=9 o=9
 
 (`h` H+ 12-bit, `s` H+ speed, `m` C15+C30 mod, `c` C15 speed, `k` C30 speed, `b` RAW compression, `p` pre-capture mode, `t` tenths 1..10, `r` post-release, `d`/`o` saved stock `d3` pre-/post-release values `0..3` or `9` unset). Legacy `zfbsNNNN.sel` files from v0.1–v0.2 are automatically migrated and removed.
 
-**Power-off while in H+:** the bit depth is a camera setting, and the camera may store it when switched off. Switch away from H+ before powering off or disabling the module so stock boots remain 14-bit.
+**NVRAM safety & power-off in H+:** `zf-burst` unconditionally resets `RawAdBits` (`0x0600040A`) to 14-bit on first load and suppresses NVRAM writes for `0x0600040A` while running. Powering off in H+, removing the battery, unloading the module, or booting without `zf-burst.wlm` always returns the camera to stock 14-bit RAW in every mode.
 
 ## Build & test
 
@@ -165,16 +165,16 @@ python3 tests/test_icons.py
 
 | Check | Result |
 |---|---|
-| Preflight, all 19 `.text` hook words, 17 `.data` pointers, 6 `.data` words, and zeroed Caves A/B (`8,920 B` / `9,104 B`) verified against stock C 3.01 EG and Fenestra `link81` | passed |
+| Preflight, `0x0600040A` NVRAM-guard site (`0x40FDDDF0` / `0x0A02954210..18`), all 19 `.text` hook words, 17 `.data` pointers, 6 `.data` words, and zeroed Caves A/B (`8,920 B` / `9,104 B`) verified against stock C 3.01 EG | passed |
 | `.wlm` package validation for `zf-c301` (`relocations = 0`, `entry_abi = 1`) | passed |
-| Host unit test `tests/test_logic.c` (153 checks under ASan/UBSan): H+ & HSFC logic, Movie-mode & IPC fail-safes, alignment & cave disjointness, 15/20/25/30 fps pre/post counts, dual-card `two_lists` / Role 0–3 dispatch, `zfbs.sel` round-trip, cold-boot reload & legacy migration, live NEF/error counter formatting & CJK-safe UI validation, full simulated IPC boot/arm/busy-holdoff/200 ms quiet-gap restore/stop-mid-flow/live-hook fail-closed restart/foreign-word rejection | passed |
+| Host unit test `tests/test_logic.c` (166 checks under ASan/UBSan): H+ & HSFC logic, unconditional first-load 14-bit reset & NVRAM-write suppression (`0x0A02954218` `2 → 0 → 2`, fail-closed on foreign word), Movie-mode & IPC fail-safes, alignment & cave disjointness, 15/20/25/30 fps pre/post counts, dual-card `two_lists` / Role 0–3 dispatch, `zfbs.sel` round-trip, cold-boot reload & legacy migration, live NEF/error counter formatting & CJK-safe UI validation, full simulated IPC boot/arm/busy-holdoff/200 ms quiet-gap restore/stop-mid-flow/live-hook fail-closed restart/foreign-word rejection | passed |
 | Host unit test `tests/test_nef.c` (3,425 checks under ASan/UBSan): strict `0x927C` MakerNote bounds, zero-copy VGA `PreviewIFD` + FHD `SubIFD[0]` segment layout, lens-agnostic `0xC7D5` + per-frame `f08` AWB & `f10` Auto WB, FX/DX/16:9/1:1 crops, 1.0–7.0 bpp TicoRAW tiers, C7D5 CRCs, MakerNote merge, truncation & corruption fuzzing | passed |
 | Host unit test `tests/test_icons.py` (4/4): analytic-geometry 72×36, 64×32, 68×36 8-bit grayscale PNG structure & reproducibility | passed |
-| `zf-qemu` + `zf-topscreen` coexistence (`link81` Fenestra, 5/5 phases): `boot` → `activate` (`m=0`, Cave A/B staged, `armed=0`, all 36 hook sites + 6 `.data` words stock, `zf-topscreen` live) → `cmod_on` + `c15_c20` (all 36 sites patched, `armed=1`, `0x0A02AE777C = 30`, `0x7022` icon) → `cmod_off` (all 36 sites + 6 `.data` words restored, `zf-topscreen` intact, `ZFBS.SEL` persisted, 0 serial faults) | passed |
+| `zf-qemu` + `zf-topscreen` coexistence (5/5 phases): `boot` → `activate` (`m=0`, Cave A/B staged, `armed=0`, all 36 hook sites + 6 `.data` words stock, `zf-topscreen` live) → `cmod_on` + `c15_c20` (all 36 sites patched, `armed=1`, `0x0A02AE777C = 30`, `0x7022` icon) → `cmod_off` (all 36 sites + 6 `.data` words restored, `zf-topscreen` intact, `ZFBS.SEL` persisted, 0 serial faults) | passed |
 | Nikon Zf C 3.01 real camera — H+ 12-bit RAW at 14 / 15 / 16 fps (mechanical shutter) | passed (v0.2–v0.3) |
 | Nikon Zf C 3.01 real camera — C15 / C20 / C25 / C30 live `.NEF` + Fine★ `.JPG`, 0.5 s pre-capture, 98-frame continuous RAW burst, 2-card Role 2 (307/307 `.NEF` decoded, 140/140 Fine★ `.JPG` + VGA/FHD valid), and `ZFBS.SEL` persistence | passed (v0.4.0) |
 
-Not yet measured on a real camera: HSFC Hook X remaining-shots & `SubIFD[0]` FHD zoom on-camera, H+ rate with the electronic shutter, 15 / 16 fps with EFCS, DX/16:9/1:1 crops in HSFC, and HE★ / 6.0 / 7.0 bpp tiers on-camera (all verified in host tests and `zf-qemu`).
+Not yet measured on a real camera: first-load 14-bit reset & `0x0600040A` NVRAM-write suppression across H+ power-off, HSFC Hook X remaining-shots & `SubIFD[0]` FHD zoom on-camera, H+ rate with the electronic shutter, 15 / 16 fps with EFCS, DX/16:9/1:1 crops in HSFC, and HE★ / 6.0 / 7.0 bpp tiers on-camera (all verified in host tests and `zf-qemu`).
 
 ## Disclaimer
 

@@ -78,7 +78,7 @@ H+ 下相机最快约为 16.4 幅/秒（1/500 秒）或 16.8 幅/秒（1/2000 �
 
 ## 工作原理
 
-- **H+（[docs/h-plus-raw.zh-CN.md](docs/h-plus-raw.zh-CN.md)）：** 监视释放模式，仅在选中 H+ 时把 `RawAdBits`（`0x0600040A`）设为 12 位（其他所有模式保持 14 位，C15/C30 中绝不写 0），并将内存中的 12 位 CH 扩展帧间隔表（`0x0A02B71FD0`）改为 66 ms（15 fps）或 62 ms（16 fps）。
+- **H+（[docs/h-plus-raw.zh-CN.md](docs/h-plus-raw.zh-CN.md)）：** 首次加载时先无条件将 `RawAdBits`（`0x0600040A`）重置为 14 位（同步重置内存与 NVRAM），随后在校验 `0x40FDDDF0` 与条目 `0x0A02954210` 后将其 NVRAM 序列化大小字（`0x0A02954218`）由 `2` 置为 `0` 以抑制 NVRAM 写入。运行期间仅在选中 H+ 时把内存中的 `0x0600040A` 设为 12 位（其他所有模式保持 14 位，C15/C30 中绝不写 0），并将内存中的 12 位 CH 扩展帧间隔表（`0x0A02B71FD0`）改为 66 ms（15 fps）或 62 ms（16 fps）。停用（`FX_EVENT_STOP`）时恢复 `0x0600040A = 1`、`0x0A02954218 = 2` 与原厂间隔表。
 - **C15 / C30（[docs/hsfc-precapture.zh-CN.md](docs/hsfc-precapture.zh-CN.md)）：** 原厂 C15/C30 本就会先把每帧以 TicoRAW 写入 DRAM Pool `0x3E` 再生成 JPEG。开启 *C15 + C30 mod* 后，`zf-burst` 将 EL1 载荷加载到两块 12 KiB DRAM 代码洞（`0x4126D000` 和 `0x41274000`，状态块位于 `core.memory`），在 `Y_ALLOC` 前写入 JPEG 画质与 `★`，保留 TicoRAW 槽位至写卡完成，以零拷贝方式封装兼容原厂的 `.NEF` 头、独立 VGA `PreviewIFD` 与 FHD `SubIFD[0]` 预览，通过相机自身的 DCF API 写入单卡或双卡，并应用自定义帧率、预拍/后拍帧数、`C20` / `C25` 图标以及未取整的 `rXX` 缓冲显示。选择 **`Off (stock)`** 会立即解除激活，等待 9 点 HSFC 忙碌保护连续两次空闲（间隔 ≥ 200 ms），然后把全部 `.text` 指令、`.data` 指针、`.data` 字和 `d3` 设置完整还原为原厂。
 
 ## 要求
@@ -88,7 +88,7 @@ H+ 下相机最快约为 16.4 幅/秒（1/500 秒）或 16.8 幅/秒（1/2000 �
   `v0.1.0-2-g67ca45f`（提交 [`67ca45f`](https://github.com/WonderLantern/Fenestra/commit/67ca45f4a6d49a095ddf7ddb1dccd5954a56c780)），目标 `zf-c301`。
 - 一张 exFAT 格式、带有 Fenestra 使用的 `FENESTRA` 文件夹的存储卡。
 
-模块在做任何改动前都会逐项校验固件预检字（8 个核心字、H+ 间隔表，以及 HSFC 所需的 Cave A/B 映射和全部 19 条 `.text` 挂钩字、17 个 `.data` 指针和 6 个 `.data` 字）；任何一项不符，对应子系统都保持未激活状态且不改动相机。
+模块在做任何改动前都会逐项校验固件预检字（8 个核心字、H+ 间隔表、`0x0600040A` NVRAM 抑制保护位 `0x40FDDDF0` / `0x0A02954210..18`，以及 HSFC 所需的 Cave A/B 映射和全部 19 条 `.text` 挂钩字、17 个 `.data` 指针和 6 个 `.data` 字）；任何一项不符，对应子系统都保持未激活状态且不改动相机（若 NVRAM 保护预检失败，H+ 保持 14 位，绝不向 NVRAM 泄漏 12 位设置）。
 
 **模块共存：** Cave A（`0x4126D000`）和 Cave B（`0x41274000`）使用未使用的全零 DRAM 代码页，与 [zf-topscreen](https://github.com/QHXWL/zf-topscreen)（`0x4127E000`）完全不重叠。`zf-topscreen` v0.4.0+ 可在 *Burst speed* 模式显示 `zf-burst` 设定的 H+ 帧率（`14`、`15`、`16`），`zf-topscreen` v0.5.1+ 在半按缓冲超过 99 张时会在肩屏闪烁显示 `99`。
 
@@ -131,7 +131,7 @@ zf-burst h=1 s=0 m=0 c=0 k=0 b=0 p=0 t=5 r=0 d=9 o=9
 
 （`h` H+ 12 位，`s` H+ 速度，`m` C15+C30 改装，`c` C15 速度，`k` C30 速度，`b` RAW 压缩，`p` 预拍模式，`t` 十分之一秒 1..10，`r` 后拍，`d`/`o` 保存的原厂 `d3` 预拍/后拍值 `0..3` 或未设置 `9`）。旧版本的 `zfbsNNNN.sel` 会自动迁移并清理。
 
-**在 H+ 下关机：** 位深是相机自身设置，相机关机时可能会保存它。建议关机或停用模块前切出 H+，确保脱离 Fenestra 启动时仍为 14 位。
+**NVRAM 安全与在 H+ 下关机：** `zf-burst` 在首次加载时会无条件将 `RawAdBits`（`0x0600040A`）重置为 14 位，并在运行期间抑制 `0x0600040A` 的 NVRAM 写入。无论在 H+ 下直接关机、拔电池、卸载模块，还是在不加载 `zf-burst.wlm` 的情况下开机，相机在所有模式下都会自动回到原厂 14 位 RAW。
 
 ## 编译与测试
 
@@ -164,16 +164,16 @@ python3 tests/test_icons.py
 
 | 检查项 | 结果 |
 |---|---|
-| 预检字、全部 19 条 `.text` 挂钩、17 个 `.data` 指针、6 个 `.data` 字以及清零的 Cave A/B（`8,920 B` / `9,104 B`）在原厂 C 3.01 EG 与 Fenestra `link81` 中逐字核对 | 通过 |
+| 预检字、`0x0600040A` NVRAM 保护位（`0x40FDDDF0` / `0x0A02954210..18`）、全部 19 条 `.text` 挂钩、17 个 `.data` 指针、6 个 `.data` 字以及清零的 Cave A/B（`8,920 B` / `9,104 B`）在原厂 C 3.01 EG 中逐字核对 | 通过 |
 | `zf-c301` 的 `.wlm` 包校验（`relocations = 0`、`entry_abi = 1`） | 通过 |
-| 主机单元测试 `tests/test_logic.c`（ASan/UBSan 下 153 项）：H+ 与 HSFC 逻辑、视频模式与 IPC 故障保护、对齐与代码洞不重叠、15/20/25/30 fps 预拍/后拍帧数、双卡 `two_lists` / 角色 0–3 分发、`zfbs.sel` 往返、冷启动重载与旧版迁移、实时 NEF/错误计数显示与全语言安全 UI 校验、完整模拟 IPC 启动/启用/忙碌保持/200 ms 静默窗口还原/中途停止/活挂钩重启拒写/异版固件拒绝 | 通过 |
+| 主机单元测试 `tests/test_logic.c`（ASan/UBSan 下 166 项）：H+ 与 HSFC 逻辑、首次加载无条件重置 14 位与 NVRAM 写入抑制（`0x0A02954218` `2 → 0 → 2`，异版字拒绝写入）、视频模式与 IPC 故障保护、对齐与代码洞不重叠、15/20/25/30 fps 预拍/后拍帧数、双卡 `two_lists` / 角色 0–3 分发、`zfbs.sel` 往返、冷启动重载与旧版迁移、实时 NEF/错误计数显示与全语言安全 UI 校验、完整模拟 IPC 启动/启用/忙碌保持/200 ms 静默窗口还原/中途停止/活挂钩重启拒写/异版固件拒绝 | 通过 |
 | 主机单元测试 `tests/test_nef.c`（ASan/UBSan 下 3,425 项）：严格 `0x927C` MakerNote 边界校验、零拷贝 VGA `PreviewIFD` + FHD `SubIFD[0]` 分段布局、去镜头硬编码 `0xC7D5` + 逐帧 `f08` 白平衡与 `f10` 自动白平衡、FX/DX/16:9/1:1 裁剪、1.0–7.0 bpp TicoRAW 档位、C7D5 CRC、MakerNote 合并、截断与随机破坏模糊测试 | 通过 |
 | 主机单元测试 `tests/test_icons.py`（4/4）：原创 72×36、64×32、68×36 8 位灰度 PNG 结构与可复现性 | 通过 |
-| `zf-qemu` + `zf-topscreen` 共存测试（`link81` Fenestra，5/5 阶段）：`boot` → `activate`（`m=0`，Cave A/B 就位，`armed=0`，36 处挂钩 + 6 个 `.data` 字保持原厂，`zf-topscreen` 生效）→ `cmod_on` + `c15_c20`（全部 36 处挂钩生效，`armed=1`，`0x0A02AE777C = 30`，`0x7022` 图标）→ `cmod_off`（全部 36 处挂钩 + 6 个 `.data` 字完整还原，`zf-topscreen` 完好，`ZFBS.SEL` 持久化，串口 0 异常） | 通过 |
+| `zf-qemu` + `zf-topscreen` 共存测试（5/5 阶段）：`boot` → `activate`（`m=0`，Cave A/B 就位，`armed=0`，36 处挂钩 + 6 个 `.data` 字保持原厂，`zf-topscreen` 生效）→ `cmod_on` + `c15_c20`（全部 36 处挂钩生效，`armed=1`，`0x0A02AE777C = 30`，`0x7022` 图标）→ `cmod_off`（全部 36 处挂钩 + 6 个 `.data` 字完整还原，`zf-topscreen` 完好，`ZFBS.SEL` 持久化，串口 0 异常） | 通过 |
 | 尼康 Zf C 3.01 真机 —— H+ 12 位 RAW 14 / 15 / 16 幅/秒（机械快门） | 通过（v0.2–v0.3） |
 | 尼康 Zf C 3.01 真机 —— C15 / C20 / C25 / C30 实时 `.NEF` + 精细★ `.JPG`、0.5 秒预拍、98 张连续 RAW 连拍、双卡角色 2（307/307 `.NEF` 解码通过、140/140 精细★ `.JPG` 及 VGA/FHD 预览完整）与 `ZFBS.SEL` 持久化 | 通过（v0.4.0） |
 
-尚未在真机上实测：HSFC Hook X 剩余张数与 `SubIFD[0]` FHD 缩放实测、H+ 电子快门速度、电子前帘快门下的 15 / 16 幅/秒、HSFC 下的 DX/16:9/1:1 裁剪以及 HE★ / 6.0 / 7.0 bpp 码率档位（均已通过主机单元测试与 `zf-qemu` 验证）。
+尚未在真机上实测：首次加载 14 位重置与 H+ 下关机的 `0x0600040A` NVRAM 写入抑制、HSFC Hook X 剩余张数与 `SubIFD[0]` FHD 缩放实测、H+ 电子快门速度、电子前帘快门下的 15 / 16 幅/秒、HSFC 下的 DX/16:9/1:1 裁剪以及 HE★ / 6.0 / 7.0 bpp 码率档位（均已通过主机单元测试与 `zf-qemu` 验证）。
 
 ## 免责声明
 
