@@ -2,9 +2,6 @@
 
 # zf-burst — 尼康 Zf 的 H+ 14–17 fps RAW 与 C15/C20/C25/C30 RAW + 预拍模块
 
-> [!NOTE]
-> **11 模块统一发布仓库：** 本模块现已收录于统一仓库 **[QHXWL/zf-mods](https://github.com/QHXWL/zf-mods)**（`v0.1.0`+），与 N-RAW / Open Gate、ProRes RAW、ProRes 422、Log3G10 / S-Log3、变形宽银幕反挤压及全部尼康 Zf C 3.01 Fenestra 模块同包发布。
-
 一个用于 **尼康 Zf（固件 C 3.01）** 的 [Fenestra](https://github.com/WonderLantern/Fenestra) `.wlm` 模块
 （模块文件 `zf-burst.wlm`，模块 id `zf-burst`）。
 
