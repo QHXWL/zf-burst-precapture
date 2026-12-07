@@ -68,6 +68,9 @@ Measured on a real Nikon Zf (H+, mechanical shutter, 12-bit NEF, from sub-second
 
 The camera tops out around 16.4 fps (1/500 s) / 16.8 fps (1/2000 s) in H+, so intervals shorter than 62 ms are not offered. Slower shutter speeds reduce every rate because exposure adds to each frame (e.g. ~13 fps at 1/125 s).
 
+> [!TIP]
+> **Turn *Photo flicker reduction* Off for full 16 fps in H+:** under 50/60 Hz indoor lighting, Nikon's *Photo flicker reduction* synchronizes mechanical and EFCS releases to AC brightness peaks (120 Hz = 8.33 ms at 60 Hz mains; 100 Hz = 10 ms at 50 Hz). That quantizes the 62 ms (16 fps) target to `8 × 8.33 ms = 66.7 ms` (**15.0 fps**) at 60 Hz or `7 × 10 ms = 70 ms` (**14.3 fps**) at 50 Hz (and lowers 14 fps to ~13.3 / 12.5 fps and 14-bit 11 fps to ~10.9 fps). Turning *Photo flicker reduction* **Off** immediately restores full unquantized 14 / 15 / 16 fps bursts.
+
 ### Trade-offs & limits
 
 - **H+ 12-bit & mechanical overclock:** H+ NEFs are 12-bit instead of 14-bit (slightly less deep-shadow latitude; all other modes stay 14-bit). Running 15 or 16 fps drives the mechanical shutter faster than Nikon's rated 14 fps (more shutter wear).
@@ -91,7 +94,7 @@ The camera tops out around 16.4 fps (1/500 s) / 16.8 fps (1/2000 s) in H+, so in
 
 Before modifying anything, the module verifies every firmware preflight word (8 core words, the H+ interval table, the `0x0600040A` NVRAM-serializer guard at `0x40FDDDF0` / `0x0A02954210..18`, and — for HSFC — Cave A/B translations and all 19 `.text` hook words, 17 `.data` pointers, and 6 `.data` words). Any mismatch leaves the affected subsystem inactive and untouched (and if the NVRAM guard preflight fails, H+ stays 14-bit so 12-bit can never leak into NVRAM).
 
-**Coexistence:** Caves A (`0x4126D000`) and B (`0x41274000`) use unused, zero-filled DRAM code pages and are disjoint from [zf-topscreen](https://github.com/QHXWL/zf-topscreen) (`0x4127E000`). `zf-topscreen` v0.4.0+ shows `zf-burst`'s H+ rate (`14`, `15`, `16`) in *Burst speed* mode, and `zf-topscreen` v0.5.1+ flashes `99` on the top LCD while the HSFC buffer exceeds 99 frames.
+**Coexistence:** Caves A (`0x4126D000`) and B (`0x41274000`) use unused, zero-filled DRAM code pages and are disjoint from [zf-topscreen](https://github.com/QHXWL/zf-topscreen) (`0x4127E000`). `zf-topscreen` v0.4.0+ shows `zf-burst`'s H+ rate (`14`, `15`, `16`) in *Burst speed* mode, v0.5.1+ flashes `99` on the top LCD while the HSFC buffer exceeds 99 frames, and v0.5.2+ accounts for *Photo flicker reduction* capping mechanical/EFCS H+ at `15`.
 
 ## Install
 
@@ -114,7 +117,7 @@ Page **Burst + Pre-capture** in the Fenestra menu (camera menu text is in Englis
 | Item | Options & behaviour |
 |---|---|
 | **H+ RAW 12-bit** | `On (12-bit, 14 fps)` (default) or `Off (14-bit, 11 fps)` |
-| **H+ speed** | `14 fps (stock)` (default), `15 fps (66 ms)`, or `16 fps (62 ms)` for 12-bit H+ |
+| **H+ speed** | `14 fps (stock)` (default), `15 fps (66 ms)`, or `16 fps (62 ms)` for 12-bit H+ (turn *Photo flicker reduction* Off for full 16 fps under AC lighting) |
 | **C15 + C30 mod** | `Off (stock)` (default) or `On (RAW, speed, precap)` — enables RAW/RAW+JPEG, C20/C25 pacing, and custom pre-/post-capture together; `Off (stock)` cleanly disarms and restores all hooks and `d3` |
 | **C15 speed** | `15 fps (stock)` (default), `20 fps (C20)`, or `25 fps (C25)` |
 | **C30 speed** | `30 fps (stock)` (default), `25 fps (C25)`, or `20 fps (C20)` |
@@ -171,7 +174,7 @@ python3 tests/test_icons.py
 | Host unit test `tests/test_nef.c` (3,425 checks under ASan/UBSan): strict `0x927C` MakerNote bounds, zero-copy VGA `PreviewIFD` + FHD `SubIFD[0]` segment layout, lens-agnostic `0xC7D5` + per-frame `f08` AWB & `f10` Auto WB, FX/DX/16:9/1:1 crops, 1.0–7.0 bpp TicoRAW tiers, C7D5 CRCs, MakerNote merge, truncation & corruption fuzzing | passed |
 | Host unit test `tests/test_icons.py` (4/4): analytic-geometry 72×36, 64×32, 68×36 8-bit grayscale PNG structure & reproducibility | passed |
 | `zf-qemu` + `zf-topscreen` coexistence (5/5 phases): `boot` → `activate` (`m=0`, Cave A/B staged, `armed=0`, all 36 hook sites + 6 `.data` words stock, `zf-topscreen` live) → `cmod_on` + `c15_c20` (all 36 sites patched, `armed=1`, `0x0A02AE777C = 30`, `0x7022` icon) → `cmod_off` (all 36 sites + 6 `.data` words restored, `zf-topscreen` intact, `ZFBS.SEL` persisted, 0 serial faults) | passed |
-| Nikon Zf C 3.01 real camera — H+ 12-bit RAW at 14 / 15 / 16 fps (mechanical shutter) | passed (v0.2–v0.3) |
+| Nikon Zf C 3.01 real camera — H+ 12-bit RAW at 14 / 15 / 16 fps (mechanical shutter; verified `14.00 / 15.00–15.09 / 16.09–16.16 fps` with *Photo flicker reduction* Off, and `15.00 fps` AC peak quantization with it On) | passed (v0.2–v0.4.1) |
 | Nikon Zf C 3.01 real camera — C15 / C20 / C25 / C30 live `.NEF` + Fine★ `.JPG`, 0.5 s pre-capture, 98-frame continuous RAW burst, 2-card Role 2 (307/307 `.NEF` decoded, 140/140 Fine★ `.JPG` + VGA/FHD valid), and `ZFBS.SEL` persistence | passed (v0.4.0) |
 
 Not yet measured on a real camera: first-load 14-bit reset & `0x0600040A` NVRAM-write suppression across H+ power-off, HSFC Hook X remaining-shots & `SubIFD[0]` FHD zoom on-camera, H+ rate with the electronic shutter, 15 / 16 fps with EFCS, DX/16:9/1:1 crops in HSFC, and HE★ / 6.0 / 7.0 bpp tiers on-camera (all verified in host tests and `zf-qemu`).

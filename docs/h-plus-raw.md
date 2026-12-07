@@ -6,7 +6,7 @@ Notes behind the **H+** part of `zf-burst` (module id `zf-burst`). For the v0.4 
 pre-capture, and C20 / C25 notes see [hsfc-precapture.md](hsfc-precapture.md). Addresses are EXPEED
 virtual addresses in the C 3.01 EG image (load base `0x40160000`). They were found by static
 disassembly and checked with memory reads in the zf-qemu emulator. The stock EG and the Fenestra
-link81 cores are identical at every address below.
+cores are identical at every address below.
 
 ## Stock rates
 
@@ -36,6 +36,14 @@ What changing it does, measured on a real camera (mechanical shutter, rate from 
   62 ms → 16.0–16.1 fps. Entries of 58, 55, 52 and 50 ms all ran at the same limit, about 59 ms plus the exposure time
   (16.4 fps at 1/500 s, 16.8 fps at 1/2000 s): the 12-bit readout (about 25 ms) plus the shutter's own cycle.
 - **Slow shutter speeds:** at 1/125 s every setting gave about 13 fps; the exposure adds to every frame.
+- **Photo flicker reduction:** `eDSID_Setting_StillFlickerReduction` (`0x0600042F`, descriptor `#193`, RAM `0x0A03E4AC98`,
+  `0 = Off`, `1 = On`; effective derived key `0x1F6E`, descriptor `#2445`, RAM `0x0A03E5C378`; live detected flag `0x266C`,
+  descriptor `#3015`, RAM `0x0A03E5CE24`). Under 50/60 Hz AC lighting, the mechanical/EFCS release loop delays each shutter
+  release to the next brightness peak (`0x40F0B5D8..0x40F0B620`, skipped by Electronic Shutter). Every frame interval therefore
+  rounds up to a multiple of the flicker half-cycle (`8.333 ms` at 60 Hz / 120 Hz peaks; `10.0 ms` at 50 Hz / 100 Hz peaks):
+  on a real Zf under 60 Hz indoor lighting, `62 ms` (16 fps) and even `50 ms` both quantized to `8 × 8.333 ms = 66.67 ms`
+  (`15.00 fps`), and 14-bit `89 ms` quantized to `11 × 8.333 ms = 91.67 ms` (`10.91 fps`). Turning *Photo flicker reduction*
+  **Off** immediately restored unquantized pacing (`14.00 / 15.00–15.09 / 16.09–16.16 fps`).
 
 ## The bit-depth setting
 

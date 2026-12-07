@@ -595,7 +595,7 @@ static FxResult ui_item(const FxServiceModule *api, uint32_t id) {
         c.parent = UI_PAGE; c.kind = FX_UI_CHOICE; c.option_count = NSPEED; c.value = sp;
         if (!tab_ok) c.flags &= ~(uint32_t)FX_UI_ENABLED;
         copy_str(c.label, sizeof(c.label), "H+ speed");
-        copy_str(c.text, sizeof(c.text), "12-bit H+ rate");
+        copy_str(c.text, sizeof(c.text), "H+ rate (flicker red. off)");
         for (uint32_t k = 0u; k < NSPEED; ++k) copy_str(c.options[k], sizeof(c.options[k]), k_speed_label[k]);
     } else if (id == UI_CMOD) {
         c.parent = UI_PAGE; c.kind = FX_UI_CHOICE; c.option_count = 2u; c.value = hm;
