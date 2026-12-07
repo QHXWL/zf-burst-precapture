@@ -33,8 +33,11 @@ What changing it does, measured on a real camera (mechanical shutter, rate from 
 - **14-bit:** setting the 14-bit CH-extended entry to 71 ms left NEF at 11 fps. The 14-bit readout (about 52 ms for a full
   frame) plus the shutter cycle is longer than 71 ms, so the camera is readout-bound.
 - **12-bit:** with the bit depth at 12 bit (below), the 12-bit entry sets the pace: 71 ms → 14.0 fps, 66 ms → 15.0–15.2 fps,
-  62 ms → 16.0–16.1 fps. Entries of 58, 55, 52 and 50 ms all ran at the same limit, about 59 ms plus the exposure time
-  (16.4 fps at 1/500 s, 16.8 fps at 1/2000 s): the 12-bit readout (about 25 ms) plus the shutter's own cycle.
+  62 ms → 16.0–16.2 fps, and 58 ms → 16.2–16.5 fps at 1/500 s (`60.8–61.5 ms`) and 16.5–16.8 fps at 1/1000–1/2000 s
+  (`59.5–60.5 ms`). Entries of 55, 52 and 50 ms — and even bypassing the H+ pacing sleep (`0x40F0B5E4`) — all hit the exact
+  same `~58.5 ms + exposure` floor (`59.47 ms` = `16.81 fps` at 1/1000 s across 152 mechanical-shutter 12-bit NEFs): the
+  camera's own 12-bit sensor readout (`27.87 ms`, IMX410 Still Type 7) plus the mechanical shutter and Live View cycle floor.
+  For that reason `17 fps (58 ms)` is the fastest *H+ speed* option offered.
 - **Slow shutter speeds:** at 1/125 s every setting gave about 13 fps; the exposure adds to every frame.
 - **Photo flicker reduction:** `eDSID_Setting_StillFlickerReduction` (`0x0600042F`, descriptor `#193`, RAM `0x0A03E4AC98`,
   `0 = Off`, `1 = On`; effective derived key `0x1F6E`, descriptor `#2445`, RAM `0x0A03E5C378`; live detected flag `0x266C`,
@@ -93,7 +96,7 @@ second word.
 2. Declares `prop_get` / `prop_set` as native bindings (`zf.burst.dsget`, `zf.burst.dsset`).
 3. Opens `core.translation`, translates the table page (read, then write access) and reads the three CH-extended words
    (`0x0A02B71FD8`, `…FE8`, `…FF8`, 8 bytes each: 12-bit ms low, 14-bit ms high). Each must have the stock 14-bit half and a
-   12-bit half that is stock or a value the module writes (66, 62; 58–50 from test builds), otherwise "table foreign" and the
+   12-bit half that is stock or a value the module writes (66, 62, 58; 55–50 from test builds), otherwise "table foreign" and the
    table is never written.
 4. Opens `card.files`, allocates a 64-byte `core.memory` buffer for file paths, declares the camera's card delete function
    `remove(path)` (`0x402E6B78`, the serialized wrapper next to the rename Fenestra uses; its first word and its call

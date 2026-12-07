@@ -1,6 +1,6 @@
 /* zf-burst.wlm v0.4:
- *  1. H+ (continuous H extended): 12-bit RAW at 14 / 15 / 16 fps (DS 0x0600040A = 0 only while in H+, 1 everywhere else;
- *     RW .data 0x0A02B71FD0 CH* 12-bit ms = stock 71/71/66, 66, or 62 ms).
+ *  1. H+ (continuous H extended): 12-bit RAW at 14 / 15 / 16 / 17 fps (DS 0x0600040A = 0 only while in H+, 1 everywhere else;
+ *     RW .data 0x0A02B71FD0 CH* 12-bit ms = stock 71/71/66, 66, 62, or 58 ms).
  *  2. C15 / C30 high-speed frame capture (HSFC):
  *     - Follows camera Image quality (RAW, RAW+JPEG, RAW+HEIF, JPEG, HEIF; 12-bit sensor readout into 14-bit TicoRAW NEF,
  *       BitsPerSample 14 / black 1008; preserves 2-card Overflow, Backup, RAW-primary + JPEG-secondary, JPEG + JPEG;
@@ -40,7 +40,7 @@
 #define TABLE_VA        UINT64_C(0x0a02b71fd0)  /* H+ ms interval table */
 #define CHX_VA(i)       (TABLE_VA + 8u + 16u * (uint64_t)(i))
 #define NROWS           3u
-#define NSPEED          3u
+#define NSPEED          4u
 #define DRAM_MIN        UINT64_C(0x0a00000000)
 #define DRAM_MAX        UINT64_C(0x0a40000000)
 #define PA_MASK         UINT64_C(0x0000fffffffff000)
@@ -65,9 +65,11 @@ enum {
 };
 
 static const uint32_t k_stock[NROWS][2] = { { 71u, 89u }, { 71u, 89u }, { 66u, 120u } };
-static const uint32_t k_speed_ms[NSPEED] = { 0u, 66u, 62u };
-static const char k_speed_label[NSPEED][28] = { "14 fps (stock)", "15 fps (66 ms)", "16 fps (62 ms)" };
-static const uint32_t k_legacy_ms[4] = { 58u, 55u, 52u, 50u };
+static const uint32_t k_speed_ms[NSPEED] = { 0u, 66u, 62u, 58u };
+static const char k_speed_label[NSPEED][28] = {
+    "14 fps (stock)", "15 fps (66 ms)", "16 fps (62 ms)", "17 fps (58 ms)"
+};
+static const uint32_t k_legacy_ms[3] = { 55u, 52u, 50u };
 
 static const char k_cmod_label[2][28] = { "Off (stock)", "On (RAW, speed, precap)" };
 static const char k_c15_label[3][28]  = { "15 fps (stock)", "20 fps (C20)", "25 fps (C25)" };
@@ -266,7 +268,7 @@ static int word_ok(uint32_t i, uint64_t v) {
     if (hi != k_stock[i][1]) return 0;
     if (lo == k_stock[i][0]) return 1;
     for (uint32_t k = 1u; k < NSPEED; ++k) if (lo == k_speed_ms[k]) return 1;
-    for (uint32_t k = 0u; k < 4u; ++k) if (lo == k_legacy_ms[k]) return 1;
+    for (uint32_t k = 0u; k < 3u; ++k) if (lo == k_legacy_ms[k]) return 1;
     return 0;
 }
 static int dword_accept(uint32_t i, uint32_t v) {
@@ -584,7 +586,7 @@ static FxResult ui_item(const FxServiceModule *api, uint32_t id) {
         c.kind = FX_UI_PAGE;
         if (ui_caps & FX_UI_CAP_ROOT) c.flags |= FX_UI_ROOT;
         copy_str(c.label, sizeof(c.label), "Burst + Pre-capture");
-        copy_str(c.text, sizeof(c.text), "H+ 14-16 fps, C15/C30 RAW");
+        copy_str(c.text, sizeof(c.text), "H+ 14-17 fps, C15/C30 RAW");
     } else if (id == UI_HMODE) {
         c.parent = UI_PAGE; c.kind = FX_UI_CHOICE; c.option_count = 2u; c.value = on;
         copy_str(c.label, sizeof(c.label), "H+ RAW 12-bit");

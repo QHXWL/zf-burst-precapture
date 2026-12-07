@@ -568,7 +568,8 @@ int main(void) {
     sim_reset_module_globals();
     parse("zf-burst m=1 e=0\n");
     ok(on == 1u && hm == 0u, "legacy v0.1 m=1 e=0 file ignores m=1");
-    parse("zf-burst h=1 s=6\n"); ok(sp == 2u, "s=6 from test build -> 16 fps");
+    parse("zf-burst h=1 s=3\n"); ok(sp == 3u, "s=3 -> 17 fps (58 ms)");
+    parse("zf-burst h=1 s=6\n"); ok(sp == 3u, "s=6 from test build -> clamped to 17 fps");
     parse("zf-burst h=0 s=1 m=2 c=2 k=1 b=6 p=2 t=10 r=4 d=2 o=1\n");
     ok(on == 0u && sp == 1u && hm == 1u && c15 == 2u && c30 == 1u && rc == 6u &&
        pm == 2u && pt == 10u && pr == 4u && orig_d3 == 2u && orig_post == 1u, "full v0.4 multi-digit parse (t=10, legacy m=2 -> 1)");
@@ -591,7 +592,9 @@ int main(void) {
     sp = 0u; ok(want_word(0) == w64(71u, 89u) && want_word(2) == w64(66u, 120u), "speed 14: stock words");
     sp = 1u; ok(want_word(0) == w64(66u, 89u) && want_word(1) == w64(66u, 89u) && want_word(2) == w64(66u, 120u), "speed 15: 12-bit 66 ms");
     sp = 2u; ok(want_word(0) == w64(62u, 89u) && want_word(1) == w64(62u, 89u) && want_word(2) == w64(62u, 120u), "speed 16: 12-bit 62 ms");
-    ok(word_ok(0, w64(71u, 89u)) && word_ok(0, w64(66u, 89u)) && word_ok(0, w64(62u, 89u)) && word_ok(0, w64(50u, 89u)), "accepted H+ words");
+    sp = 3u; ok(want_word(0) == w64(58u, 89u) && want_word(1) == w64(58u, 89u) && want_word(2) == w64(58u, 120u), "speed 17: 12-bit 58 ms");
+    ok(word_ok(0, w64(71u, 89u)) && word_ok(0, w64(66u, 89u)) && word_ok(0, w64(62u, 89u)) &&
+       word_ok(0, w64(58u, 89u)) && word_ok(0, w64(50u, 89u)), "accepted H+ words");
     ok(!word_ok(0, w64(71u, 71u)) && !word_ok(0, w64(49u, 89u)) && !word_ok(2, w64(66u, 89u)), "foreign H+ words rejected");
 
     /* 5. Exhaustive UI control & status string checks (<=8 options, <=27 chars, CJK-safe) */
