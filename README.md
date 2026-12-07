@@ -2,6 +2,9 @@
 
 # zf-burst — 14–17 fps H+ RAW and C15/C20/C25/C30 RAW + Pre-Capture on the Nikon Zf
 
+> [!NOTE]
+> **Unified 11-module suite:** This module is now also included in the unified **[QHXWL/zf-mods](https://github.com/QHXWL/zf-mods)** repository (`v0.1.0`+), alongside N-RAW / Open Gate, ProRes RAW, ProRes 422, Log3G10 / S-Log3, Anamorphic Desqueeze, and all other Nikon Zf C 3.01 Fenestra modules in one combined release.
+
 A [Fenestra](https://github.com/WonderLantern/Fenestra) `.wlm` module for the **Nikon Zf, firmware C 3.01**
 (module file `zf-burst.wlm`, module id `zf-burst`).
 
